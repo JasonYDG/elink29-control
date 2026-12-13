@@ -6,7 +6,7 @@
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=27">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=29" defer></script>
+  <script src="app.js?v=30" defer></script>
 </head>
 <body>
   <main>
@@ -67,6 +67,7 @@
       <h2>时钟与刷新</h2>
       <dl>
         <div><dt>相对电脑时间</dt><dd id="clock-offset">—</dd></div>
+        <div><dt>采样质量</dt><dd id="clock-quality">—</dd></div>
         <div><dt>运行电压</dt><dd id="screen-health">—</dd></div>
         <div><dt>屏幕全刷间隔</dt><dd id="refresh-current">—</dd></div>
         <div><dt>走时补偿</dt><dd id="rate-current">—</dd></div>
@@ -75,13 +76,15 @@
       <div class="image-options">
         <label>校准观测时长
           <select id="observe-minutes" disabled>
-            <option value="5">5 分钟</option><option value="10">10 分钟</option>
-            <option value="30">30 分钟</option><option value="60" selected>60 分钟</option>
+            <option value="60">1 小时</option><option value="360" selected>6 小时（推荐）</option>
+            <option value="720">12 小时</option><option value="1440">24 小时</option>
           </select>
         </label>
+        <button id="sync-only" class="primary" disabled>仅同步时间</button>
         <button id="sync-clock" disabled>校时并开始观测</button>
         <button id="read-clock" disabled>检测时间偏差</button>
       </div>
+      <p class="clock-help">仅同步时间会结束观测并保留补偿。自动校准分 5 次测量，保持连接可自动采样，断开后可在同一浏览器继续。观测时长不代表定时校时。</p>
       <div id="clock-progress-panel" hidden>
         <p id="clock-observation"></p>
         <progress id="clock-progress" aria-label="校准进度" aria-describedby="clock-observation"></progress>
