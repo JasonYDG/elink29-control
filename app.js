@@ -382,8 +382,10 @@ function screenTime(seconds) {
 }
 
 function notified(event) {
+    const receivedMono = performance.now();
+    const receivedAt = Date.now();
     const raw = event.target.value;
-    if (event.target !== characteristic || !pending || pending.outcome || raw.byteLength !== pending.length) return;
+    if (event.target !== characteristic || !pending || pending.sentMono == null || pending.outcome || raw.byteLength !== pending.length) return;
     const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
     if (bytes[0] !== 0x72 || bytes[1] !== 1 || raw.getUint16(bytes.length - 2, true) !== frameChecksum(bytes) ||
         raw.getUint32(3, true) !== pending.token || (bytes[2] & 0x3f) !== pending.wireOp) return;
@@ -430,10 +432,10 @@ function notified(event) {
     if (pending.target === activeTarget) showTargetStatus(page, seconds);
     if (bytes[11] === 1 && pending.target) rememberTarget(pending.target, page);
     if (bytes[11] === 1 && pending.statusOnly) {
-        const rtt = performance.now() - pending.sentMono;
+        const rtt = receivedMono - pending.sentMono;
         pending.onReply?.({seconds, phase: bytes[12] >>> 4,
             rtt, started: pending.sentAt, mono: pending.sentMono,
-            wallJump: Math.abs(Date.now() - pending.sentAt - rtt) > 125});
+            wallJump: Math.abs(receivedAt - pending.sentAt - rtt) > 125});
         complete();
         return;
     }
@@ -630,14 +632,12 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
     token ??= crypto.getRandomValues(new Uint32Array(1))[0] || 1;
     if (addressed) token = ((token & 0x0fffffff) + target * 0x10000000) || 1;
     const wireOp = op | (fleet ? FLEET : addressed ? ADDRESSED : 0);
-    if (typeof argument === "function") argument = argument();
-    const packet = requestPacket(wireOp, token, argument, pixels, target);
     const output = op === SET_PAGE || confirm?.op === SET_PAGE ? "#page-status" : imageCommand(op) ? "#upload-status" :
         statusOnly || op === CLOCK_CONFIG ? "#clock-status" : "#message";
     return new Promise(resolve => {
         const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : fleet && op === DISCOVER ? 74000 : 60000);
-        const job = pending = {op, wireOp, token, timer, resolve, argument, target, length: packet.length,
-            sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply, output, writing: true};
+        const job = pending = {op, wireOp, token, timer, resolve, target,
+            confirm, statusOnly, onReply, output, writing: true};
         buttons();
         if (message) show(message, false, output, target);
         const control = characteristic;
@@ -649,7 +649,20 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
         };
         job.writeTimer = setTimeout(recoverWrite, BLE_WRITE_TIMEOUT_MS);
         // A radio notification can arrive before the browser resolves the ATT write.
-        Promise.resolve().then(() => pending === job && StellarBridge.write(control, packet)).then(() => {
+        Promise.resolve().then(() => {
+            if (pending !== job) return;
+            // Date and RTT start at dispatch, after UI work and the previous ATT write.
+            job.sentMono = performance.now();
+            job.sentAt = Date.now();
+            job.argument = typeof argument === "function" ? argument(job.sentAt, job.sentMono) : argument;
+            if (job.argument == null || control !== characteristic) {
+                finishCommand("", true);
+                return;
+            }
+            const packet = requestPacket(wireOp, token, job.argument, pixels, target);
+            job.length = packet.length;
+            return StellarBridge.write(control, packet);
+        }).then(() => {
             if (pending !== job) return;
             clearTimeout(job.writeTimer);
             job.writing = false;
@@ -873,7 +886,8 @@ async function runClock(button, work) {
         !characteristic || (button && $(button).disabled)) return;
     clockBusy = true;
     try {
-        showClockProgress("正在与 2.9 寸屏通信，等待回执…");
+        showClockProgress(button === "#sync-only" || button === "#sync-clock" ?
+            "正在唤醒 2.9 寸屏，应答后再取电脑时间…" : "正在与 2.9 寸屏通信，等待回执…");
         buttons();
         status("#clock-status", "正在读取 2.9 寸屏…");
         await work();
@@ -955,44 +969,68 @@ async function initializeClock(statusChecked = false) {
     }
 }
 
-async function setCoarseClock(sample) {
-    // Re-read the browser clock at send time. Any remaining transit delay is
-    // measured again and corrected on the screen by the relative adjustment.
-    const lead = Math.min(sample.rtt / 2000, 0.5);
-    if (!await send(1, () => Math.round(localSeconds(Date.now()) + lead), "", {statusOnly: true}))
-        throw new Error("校时未收到完成回执，请重新检测。");
+function currentClockSample(sample, now, mono) {
+    // Even a good median can precede a final slow read or a suspended tab.
+    return mono >= sample.mono && mono - sample.mono <= 4000 &&
+        Math.abs(now - sample.at - (mono - sample.mono)) <= 125 &&
+        new Date(now).getTimezoneOffset() === sample.zone;
 }
 
 async function syncAndReadBack() {
+    const control = characteristic, target = activeTarget;
+    showClockProgress("等待目标屏应答，尚未发送时间…");
     const relative = bridgeRevision === 7 && !!clockInfo?.supportsStorage &&
         await send(CLOCK_CONFIG, SHIFT_ZERO, "", {statusOnly: true});
-    let sample = await measureClock("正在测量时差和转发延迟");
-    let correction = SHIFT_ZERO - Math.round(sample.offset * 4);
-    if (!relative || correction < SHIFT_FIRST || correction >= SHIFT_END) {
-        showClockProgress("正在对齐日期和整秒…");
-        await setCoarseClock(sample);
-        sample = await measureClock("正在读回初次校时结果");
-    }
-    if (!relative) {
-        displayOffset(sample);
-        if (Math.abs(sample.offset) > 2 + sample.error)
-            throw new Error("旧固件校时读回偏差仍较大。请重试或更新 2.9 寸固件。");
-        return sample;
-    }
-    for (let attempts = 0; attempts < 2; attempts++) {
-        if (Math.abs(sample.offset) + sample.error <= SYNC_BOUND) break;
-        correction = SHIFT_ZERO - Math.round(sample.offset * 4);
-        if (sample.error <= 0.5 && correction !== SHIFT_ZERO && correction >= SHIFT_FIRST && correction < SHIFT_END) {
-            showClockProgress("正在由屏幕补偿时间差…");
-            if (!await send(CLOCK_CONFIG, correction, "", {statusOnly: true}))
-                throw new Error("屏幕未确认相对校时，请先重新读回时间。");
+    let writes = 0, expired = 0;
+    for (;;) {
+        const sample = await measureClock(writes ? "正在读回并验证校时结果" : "正在测量时差和转发延迟");
+        if (control !== characteristic || target !== activeTarget) throw new Error("目标屏已切换，请重新校时。");
+        if (!currentClockSample(sample, Date.now(), performance.now())) {
+            if (++expired <= 2) continue;
+            throw new ClockPrecisionWarning("采样已过期，请保持页面在前台重新校时。");
         }
-        sample = await measureClock("正在验证校时误差");
+        if (relative ? Math.abs(sample.offset) + sample.error <= SYNC_BOUND :
+            writes && Math.abs(sample.offset) <= 2 + sample.error) {
+            logClockReading(sample);
+            return sample;
+        }
+        displayOffset(sample);
+        if (writes >= (relative ? 3 : 2))
+            throw new ClockPrecisionWarning(relative ?
+                `校时精度暂未确认在 ${SYNC_BOUND} 秒内（测量不确定度 ±${sample.error.toFixed(2)} 秒）。可继续读时、切页或传图。` :
+                "旧固件校时读回偏差仍较大。请重试或更新 2.9 寸固件。");
+
+        // A bridge ACK is not proof that the target is still listening. Only a
+        // matching STATUS response from the selected screen can arm a write.
+        showClockProgress("正在确认目标屏在线，随后按电脑当前时间校时…");
+        const probe = await clockStatus();
+        const correction = SHIFT_ZERO - Math.round(sample.offset * 4);
+        const shift = relative && correction >= SHIFT_FIRST && correction < SHIFT_END;
+        let stale = false, sent;
+        const ok = await send(shift ? CLOCK_CONFIG : 1, (now, mono) => {
+            const age = mono - probe.mono;
+            // Include delayed ATT completion and tab suspension in the guard.
+            // The R7 bridge may repeat the same packet for up to 54 seconds.
+            if (control !== characteristic || target !== activeTarget || probe.wallJump ||
+                probe.rtt < 0 || probe.rtt > 500 || age < probe.rtt || age > 750 ||
+                Math.abs(now - probe.started - age) > 125 ||
+                !currentClockSample(sample, now, mono)) {
+                stale = true;
+                return null;
+            }
+            sent = Math.round(localSeconds(now) + probe.rtt / 2000);
+            return shift ? correction : sent;
+        }, "", {statusOnly: true, target});
+        if (stale) {
+            if (++expired <= 2) continue;
+            throw new ClockPrecisionWarning("目标屏应答过慢或电脑时间变化，已取消本次发送。请重新检测。");
+        }
+        if (!ok) throw new Error("校时未收到完成回执，请先重新检测时间偏差。");
+        ++writes;
+        show(shift ? "目标屏已应答，已按实测时差微调，正在核验。" :
+            `目标屏已应答，本次发送的电脑时间为 ${screenTime(sent)}，正在核验。`, false, "#clock-status");
+        // Never replay a write. Re-measure first, even after a successful ACK.
     }
-    displayOffset(sample);
-    if (Math.abs(sample.offset) + sample.error > SYNC_BOUND)
-        throw new ClockPrecisionWarning(`校时精度暂未确认在 ${SYNC_BOUND} 秒内（测量不确定度 ±${sample.error.toFixed(2)} 秒）。可继续读时、切页或传图。`);
-    return sample;
 }
 
 function clockFit(points) {

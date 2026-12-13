@@ -6,7 +6,7 @@
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=27">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=30" defer></script>
+  <script src="app.js?v=31" defer></script>
 </head>
 <body>
   <main>
@@ -84,7 +84,7 @@
         <button id="sync-clock" disabled>校时并开始观测</button>
         <button id="read-clock" disabled>检测时间偏差</button>
       </div>
-      <p class="clock-help">仅同步时间会结束观测并保留补偿。自动校准分 5 次测量，保持连接可自动采样，断开后可在同一浏览器继续。观测时长不代表定时校时。</p>
+      <p class="clock-help">校时会先等 2.9 寸屏应答，再按电脑当前时间校准并读回核对。仅同步时间会结束观测并保留补偿。自动校准分 5 次测量，断开后可在同一浏览器继续。观测时长不代表定时校时。</p>
       <div id="clock-progress-panel" hidden>
         <p id="clock-observation"></p>
         <progress id="clock-progress" aria-label="校准进度" aria-describedby="clock-observation"></progress>
