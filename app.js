@@ -8,7 +8,7 @@ const IMAGE_START = 5, IMAGE_DATA = 6, IMAGE_END = 7, IMAGE_ABORT = 8;
 const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 1024;
 const SCREEN_HEALTH = 1000;
 const SHIFT_FIRST = 1024, SHIFT_ZERO = 1232, SHIFT_END = 1440;
-const SYNC_BOUND = 0.75;
+const SYNC_BOUND = 0.50, LEGACY_SYNC_BOUND = 1.50;
 const BLE_WRITE_TIMEOUT_MS = 8000;
 class ClockPrecisionWarning extends Error {}
 const DISCOVER = 10, FLEET = 0x10, ADDRESSED = 0x20;
@@ -291,7 +291,7 @@ function clearClockDetails() {
     clockOnly = false;
     retryObservationAt = 0;
     status("#page-status", "");
-    status("#clock-status", "选用目标屏后即可校准。观测越久，估算越精确。");
+    status("#clock-status", "选用 2.9 寸屏后自动校时。");
 }
 
 function complete(message, error = false) {
@@ -419,6 +419,12 @@ function notified(event) {
                 supplyMv: seconds & 0xffff, rxMv: seconds >>> 16 & 0x7fff, resumed: !!(seconds & 0x80000000), boot: bytes[12] >>> 4
             });
             complete("", bytes[11] !== 1);
+            return;
+        }
+        // Only a target rejection identifies old firmware. Busy or missing replies are inconclusive.
+        if (pending.argument === SHIFT_ZERO && bytes[11] === 3) {
+            pending.onReply?.({unsupported: true});
+            complete();
             return;
         }
         if (bytes[11] === 1) pending.onReply?.({
@@ -727,7 +733,7 @@ $("#target-fleet").addEventListener("click", async event => {
     show(`已选用 ${screenName(id)}。`);
     buttons();
     $("#target-label").focus();
-    runClock(null, () => initializeClock(true));
+    return runClock(null, () => initializeClock(true));
 });
 $("#use-target").addEventListener("click", () => {
     if ($("#use-target").disabled || !relayReady || pending) return;
@@ -735,7 +741,7 @@ $("#use-target").addEventListener("click", () => {
     targetState = "selected";
     show("已选用单台旧版 Stellar-L，可校时或切换页面。");
     buttons();
-    if (bridgeRevision >= 5) runClock(null, initializeClock);
+    return runClock(null, initializeClock);
 });
 document.querySelectorAll("[data-op]").forEach(button => button.addEventListener("click", () => {
     if (button.disabled || targetState !== "selected") return;
@@ -775,14 +781,14 @@ function matchingClockSamples(rows, precise) {
                 zone: new Date(at).getTimezoneOffset(), rtt: x.rtt, error: step / 2 + x.rtt / 2000,
                 offset: x.seconds + (precise ? x.phase * step : 0) + step / 2 - localSeconds(at)};
         }).sort((a, b) => a.rtt - b.rtt).slice(0, 5);
-    if (usable.length < (precise ? 3 : 1))
+    if (usable.length < 3)
         throw new ClockPrecisionWarning("可用的低延迟回执不足，请靠近转发屏后重试。未使用慢回执校准。");
     const median = a => a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)];
     const center = median(usable.map(x => x.offset));
     const good = usable.filter(x => x.zone === usable[0].zone &&
         Math.abs(x.offset - center) <= x.error + usable[0].error &&
         Math.abs(x.at - usable[0].at - (x.mono - usable[0].mono)) < 125);
-    if (good.length < (precise ? 3 : 1))
+    if (good.length < 3)
         throw new ClockPrecisionWarning("读数不一致，已跳过本次校准。");
     const middle = median(good.map(x => x.offset));
     const chosen = good.find(x => x.offset === middle);
@@ -791,7 +797,7 @@ function matchingClockSamples(rows, precise) {
 
 async function measureClock(label = "正在读取屏幕时间") {
     const precise = !!clockInfo?.supportsStorage;
-    const count = precise ? 7 : 2;
+    const count = precise ? 7 : 5;
     const rows = [];
     for (let i = 0; i <= count; ++i) {
         showClockProgress(i ? label + " · " + i + "/" + count : "唤醒目标屏，等待首个回执…", i, count);
@@ -931,42 +937,54 @@ async function beginObservation() {
 }
 
 async function initializeClock(statusChecked = false) {
+    status("#clock-status", "已选用目标屏，正在自动校时…");
     if (!statusChecked) await clockStatus();
     const profile = loadProfile();
-    let current = await clockConfig();
-    const preferred = current.scheduledRefresh ? profile.scheduledMinutes : profile.minutes;
-    if (!current.hourlyOnly && preferred && preferred !== current.minutes &&
-        (!current.scheduledRefresh || REFRESH_SCHEDULES.has(preferred)))
-        current = await clockConfig(preferred);
-    if (!current.supportsStorage) {
-        status("#clock-status", "此版本可校时。自动观测和屏上保存需要更新 2.9 寸固件。");
+    const current = bridgeRevision >= 5 ? await clockConfig() : null;
+    const prior = profile.observation;
+    const sample = await syncAndReadBack(prior);
+    if (!current?.supportsStorage) {
+        status("#clock-status", "已自动校时并读回核对。此版本不支持自动观测。");
+        if (current) await restoreRefresh(current, profile);
         return;
     }
     const health = await readScreenHealth();
     observationMinutes = OBSERVE_OPTIONS.includes(profile.observationMinutes) ?
         profile.observationMinutes : DEFAULT_OBSERVE_MINUTES;
     $("#observe-minutes").value = String(observationMinutes);
-    const sample = await measureClock();
-    logClockReading(sample);
-    const prior = profile.observation;
+    await restoreRefresh(current, profile);
     if (prior?.version === 2 && prior.period === current.period && prior.stored === current.stored &&
         prior.healthKey && prior.healthKey === clockHealthKey(health) && prior.points?.length >= 1 &&
+        health.supplyMv >= 2600 && health.rxMv >= 2600 && prior.points[0].zone === sample.zone &&
         prior.points.length < 5 && prior.step >= 15 * MINUTE_MS &&
         Date.now() >= prior.at && Date.now() - prior.at <= 7 * DAY_MS) {
-        saveObservation(prior);
-        status("#clock-status", "已接续上次观测，保留屏幕当前时间。");
+        if (sample.shiftSeconds === null) {
+            // Absolute sync resets the timer phase. The old and new samples cannot be fitted together.
+            newObservation(sample, health, prior.review);
+            return;
+        }
+        saveObservation({...prior, shiftSeconds: (prior.shiftSeconds || 0) + sample.shiftSeconds});
+        status("#clock-status", "已自动校时并接续上次观测。");
         return finishObservation(sample, health);
     }
     saveObservation(null);
     if (prior) {
-        status("#clock-status", "之前的观测已失效或设备状态有变化。保留原补偿，请重新开始观测。", "warning");
+        status("#clock-status", "已自动校时。之前的观测已失效，保留原补偿，请重新开始观测。", "warning");
     } else if (current.stored) {
-        status("#clock-status", "已保留屏内补偿。仅同步时间不会修改补偿，重新观测可重新估算。");
+        status("#clock-status", "已自动校时并读回核对，保留屏内走时补偿。");
     } else if (clockHealthKey(health)) {
-        await beginObservation();
+        displayDailyDrift(null);
+        newObservation(sample, health);
     } else {
-        status("#clock-status", "复位状态未确认，可单独同步时间，已暂停自动校准。", "warning");
+        status("#clock-status", "已自动校时。复位状态未确认，已暂停自动观测。", "warning");
     }
+}
+
+async function restoreRefresh(current, profile) {
+    const preferred = current.scheduledRefresh ? profile.scheduledMinutes : profile.minutes;
+    if (!current.hourlyOnly && preferred && preferred !== current.minutes &&
+        (!current.scheduledRefresh || REFRESH_SCHEDULES.has(preferred)))
+        await clockConfig(preferred);
 }
 
 function currentClockSample(sample, now, mono) {
@@ -976,12 +994,18 @@ function currentClockSample(sample, now, mono) {
         new Date(now).getTimezoneOffset() === sample.zone;
 }
 
-async function syncAndReadBack() {
+async function syncAndReadBack(prior = null) {
     const control = characteristic, target = activeTarget;
     showClockProgress("等待目标屏应答，尚未发送时间…");
-    const relative = bridgeRevision === 7 && !!clockInfo?.supportsStorage &&
-        await send(CLOCK_CONFIG, SHIFT_ZERO, "", {statusOnly: true});
-    let writes = 0, expired = 0;
+    let relative = false;
+    if (bridgeRevision === 7 && clockInfo?.supportsStorage) {
+        let capability;
+        if (!await send(CLOCK_CONFIG, SHIFT_ZERO, "", {statusOnly: true, onReply: data => { capability = data; }}))
+            throw new ClockPrecisionWarning("未能确认屏幕校时能力，未发送时间。请稍后重试。");
+        relative = !capability.unsupported;
+    }
+    const bound = relative ? SYNC_BOUND : LEGACY_SYNC_BOUND;
+    let writes = 0, expired = 0, shiftSeconds = 0;
     for (;;) {
         const sample = await measureClock(writes ? "正在读回并验证校时结果" : "正在测量时差和转发延迟");
         if (control !== characteristic || target !== activeTarget) throw new Error("目标屏已切换，请重新校时。");
@@ -989,23 +1013,26 @@ async function syncAndReadBack() {
             if (++expired <= 2) continue;
             throw new ClockPrecisionWarning("采样已过期，请保持页面在前台重新校时。");
         }
-        if (relative ? Math.abs(sample.offset) + sample.error <= SYNC_BOUND :
-            writes && Math.abs(sample.offset) <= 2 + sample.error) {
+        if (Math.abs(sample.offset) + sample.error <= bound) {
             logClockReading(sample);
-            return sample;
+            return {...sample, shiftSeconds};
         }
         displayOffset(sample);
         if (writes >= (relative ? 3 : 2))
-            throw new ClockPrecisionWarning(relative ?
-                `校时精度暂未确认在 ${SYNC_BOUND} 秒内（测量不确定度 ±${sample.error.toFixed(2)} 秒）。可继续读时、切页或传图。` :
-                "旧固件校时读回偏差仍较大。请重试或更新 2.9 寸固件。");
+            throw new ClockPrecisionWarning(
+                `校时精度暂未确认在 ${bound.toFixed(2)} 秒内（测量不确定度 ±${sample.error.toFixed(2)} 秒）。可继续读时、切页或传图。`);
 
         // A bridge ACK is not proof that the target is still listening. Only a
         // matching STATUS response from the selected screen can arm a write.
         showClockProgress("正在确认目标屏在线，随后按电脑当前时间校时…");
         const probe = await clockStatus();
-        const correction = SHIFT_ZERO - Math.round(sample.offset * 4);
-        const shift = relative && correction >= SHIFT_FIRST && correction < SHIFT_END;
+        // Two bounded relative moves cover a missed wake cycle without encoding a stale date.
+        const quarters = -Math.round(sample.offset * 4);
+        const shift = relative && quarters >= 2 * (SHIFT_FIRST - SHIFT_ZERO) &&
+            quarters <= 2 * (SHIFT_END - 1 - SHIFT_ZERO);
+        const correction = Math.max(SHIFT_FIRST, Math.min(SHIFT_END - 1, SHIFT_ZERO + quarters));
+        // A lost ACK must never leave a pre-write observation resumable as if nothing changed.
+        if (prior && !writes && target === activeTarget && control === characteristic) saveObservation(null);
         let stale = false, sent;
         const ok = await send(shift ? CLOCK_CONFIG : 1, (now, mono) => {
             const age = mono - probe.mono;
@@ -1019,6 +1046,10 @@ async function syncAndReadBack() {
                 return null;
             }
             sent = Math.round(localSeconds(now) + probe.rtt / 2000);
+            if (sent < 0 || sent >= 3155760000) {
+                stale = true;
+                return null;
+            }
             return shift ? correction : sent;
         }, "", {statusOnly: true, target});
         if (stale) {
@@ -1026,6 +1057,7 @@ async function syncAndReadBack() {
             throw new ClockPrecisionWarning("目标屏应答过慢或电脑时间变化，已取消本次发送。请重新检测。");
         }
         if (!ok) throw new Error("校时未收到完成回执，请先重新检测时间偏差。");
+        shiftSeconds = shift && shiftSeconds !== null ? shiftSeconds + (correction - SHIFT_ZERO) / 4 : null;
         ++writes;
         show(shift ? "目标屏已应答，已按实测时差微调，正在核验。" :
             `目标屏已应答，本次发送的电脑时间为 ${screenTime(sent)}，正在核验。`, false, "#clock-status");
@@ -1076,7 +1108,8 @@ async function finishObservation(sample, health) {
     const info = await clockConfig();
     if (!info.supportsStorage || info.period !== base.period || info.stored !== base.stored)
         return stop("观测期间屏内补偿已改变。");
-    const points = [...base.points, sample];
+    // Fit drift on a continuous timeline, excluding confirmed quarter-second adjustments on reconnect.
+    const points = [...base.points, {...sample, offset: sample.offset - (base.shiftSeconds || 0)}];
     const fit = clockFit(points);
     if (!fit || sample.at - base.at > 7 * DAY_MS) return stop("时间跳变或各段走时不一致，请重新观测。");
     if (points.length < 5) {

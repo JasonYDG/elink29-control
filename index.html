@@ -6,7 +6,7 @@
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=27">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=31" defer></script>
+  <script src="app.js?v=32" defer></script>
 </head>
 <body>
   <main>
@@ -84,7 +84,7 @@
         <button id="sync-clock" disabled>校时并开始观测</button>
         <button id="read-clock" disabled>检测时间偏差</button>
       </div>
-      <p class="clock-help">校时会先等 2.9 寸屏应答，再按电脑当前时间校准并读回核对。仅同步时间会结束观测并保留补偿。自动校准分 5 次测量，断开后可在同一浏览器继续。观测时长不代表定时校时。</p>
+      <p class="clock-help">每次选用屏幕都会自动校时，保留已保存的走时补偿。自动和手动校时都会多次测量通信延迟，校时后读回核对，无需接线。「仅同步时间」会结束观测。</p>
       <div id="clock-progress-panel" hidden>
         <p id="clock-observation"></p>
         <progress id="clock-progress" aria-label="校准进度" aria-describedby="clock-observation"></progress>
@@ -111,7 +111,7 @@
         <button id="apply-refresh" disabled>保存全刷间隔</button>
       </div>
       <p id="refresh-power-help" class="clock-help" hidden>全刷越频繁，耗电越多。网页关闭后，设备仍会按所选间隔运行。手动切页会立即刷新。</p>
-      <p id="clock-status" role="status">选用目标屏后即可校准。观测越久，估算越精确。</p>
+      <p id="clock-status" role="status">选用 2.9 寸屏后自动校时。</p>
     </section>
     <section id="image-section">
       <h2>传图到 2.9 寸</h2>
