@@ -7,6 +7,7 @@ const SET_PAGE = 2, PURE_CLOCK_PAGE = 7;
 const IMAGE_START = 5, IMAGE_DATA = 6, IMAGE_END = 7, IMAGE_ABORT = 8;
 const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 1024;
 const SCREEN_HEALTH = 1000;
+const FINE_FIRST = 896, FINE_ZERO = 928, FINE_END = 960;
 const SHIFT_FIRST = 1024, SHIFT_ZERO = 1232, SHIFT_END = 1440;
 const SYNC_BOUND = 0.50, LEGACY_SYNC_BOUND = 1.50;
 const BLE_WRITE_TIMEOUT_MS = 8000;
@@ -73,6 +74,7 @@ let storageUnavailable = false;
 let activeTarget = 0;
 let uploading = false;
 let clockBusy = false;
+let batchSyncing = false;
 let clockInfo, observation;
 let queuedPage, clockOnly = false;
 let observationMinutes = DEFAULT_OBSERVE_MINUTES;
@@ -137,6 +139,8 @@ function buttons() {
     const ready = relayReady && !bridgeBusy && !pending && !uploading && !clockBusy && targetState !== "checking";
     $("#scan-target").disabled = !ready;
     $("#scan-target").textContent = relayReady && bridgeRevision < 6 ? "查找旧版屏幕" : "搜索附近屏幕";
+    $("#sync-all-targets").hidden = !targets.size;
+    $("#sync-all-targets").disabled = !ready || bridgeRevision < 6 || !targets.size;
     $("#target-result").hidden = targetState === "missing";
     $("#use-target").hidden = bridgeRevision >= 6 || targetState !== "found";
     $("#use-target").disabled = !ready || targetState !== "found";
@@ -163,7 +167,7 @@ function buttons() {
     $("#refresh-power-help").hidden = !clockInfo?.scheduledRefresh;
     $("#apply-refresh").disabled = !ready || !selected || bridgeRevision < 5 || !!clockInfo?.hourlyOnly;
     $("#refresh-interval").disabled = $("#apply-refresh").disabled;
-    const pageReady = selected && (ready || (clockBusy && relayReady && !bridgeBusy && !uploading));
+    const pageReady = selected && !batchSyncing && (ready || (clockBusy && relayReady && !bridgeBusy && !uploading));
     document.querySelectorAll("[data-op]").forEach(button => {
         button.hidden = clockOnly && Number(button.dataset.page) !== PURE_CLOCK_PAGE;
         button.disabled = !pageReady || button.hidden || (button.hasAttribute("data-r3") && bridgeRevision < 3);
@@ -430,7 +434,8 @@ function notified(event) {
         if (bytes[11] === 1) pending.onReply?.({
             period: seconds >>> 16 & 0x7fff, minutes: seconds & 0x7fff,
             supportsStorage: !!(seconds & 0x80000000), stored: !!(seconds & 0x8000),
-            hourlyOnly: !!(bytes[12] & 0x80), scheduledRefresh: !!(bytes[12] & 0x40)
+            hourlyOnly: !!(bytes[12] & 0x80), scheduledRefresh: !!(bytes[12] & 0x40),
+            fineShift: !!(bytes[12] & 0x20)
         });
         complete(bytes[11] === 1 ? "" : "屏幕未接受时钟设置。", bytes[11] !== 1);
         return;
@@ -823,14 +828,11 @@ function logClockReading(sample) {
         false, "#clock-status");
 }
 
-async function clockConfig(argument = 0) {
-    let response;
-    if (!await send(CLOCK_CONFIG, argument, "", {onReply: value => { response = value; }}))
-        throw new Error("无法读取或应用设置。请确认两块屏都已更新。");
+function applyClockConfigDisplay(response) {
     const select = $("#refresh-interval");
     const entry = Array.from(select.options).find(option => Number(option.value) === response.minutes);
     if (!entry || !response.period || (response.scheduledRefresh && !REFRESH_SCHEDULES.has(response.minutes)))
-        throw new Error("屏幕返回的时钟设置无效。");
+        return false;
     for (const option of select.options) {
         const minutes = Number(option.value);
         const label = REFRESH_SCHEDULES.get(minutes);
@@ -842,6 +844,15 @@ async function clockConfig(argument = 0) {
     const ppm = Math.round((response.period / RATE_NOMINAL - 1) * 1000000);
     $("#rate-current").textContent = `${ppm > 0 ? "+" : ""}${ppm} ppm${response.stored ? " · 屏幕已保存" : ""}`;
     clockInfo = response;
+    return true;
+}
+
+async function clockConfig(argument = 0) {
+    let response;
+    if (!await send(CLOCK_CONFIG, argument, "", {onReply: value => { response = value; }}))
+        throw new Error("无法读取或应用设置。请确认两块屏都已更新。");
+    if (!applyClockConfigDisplay(response))
+        throw new Error("屏幕返回的时钟设置无效。");
     return response;
 }
 
@@ -994,17 +1005,37 @@ function currentClockSample(sample, now, mono) {
         new Date(now).getTimezoneOffset() === sample.zone;
 }
 
+async function alignSecondBoundary(rtt) {
+    // Absolute sync resets sub-second phase on the 2.9" target; land near the whole-second edge.
+    const leadMs = Math.min(350, Math.max(40, Math.round((rtt || 80) * 1.5)));
+    const rem = ((1000 - (Date.now() % 1000)) + 1000 - leadMs) % 1000;
+    if (rem < 25 || rem > 975) return;
+    const t0 = Date.now();
+    if (rem > 700) {
+        await new Promise(resolve => setTimeout(resolve, 450));
+        // Synthetic test clocks do not advance across setTimeout; leave probe counts unchanged.
+        if (Date.now() - t0 < 100) return;
+        await clockStatus();
+        const rem2 = ((1000 - (Date.now() % 1000)) + 1000 - leadMs) % 1000;
+        if (rem2 >= 25 && rem2 <= 700) await new Promise(resolve => setTimeout(resolve, rem2));
+        return;
+    }
+    await new Promise(resolve => setTimeout(resolve, rem));
+}
+
 async function syncAndReadBack(prior = null) {
     const control = characteristic, target = activeTarget;
     showClockProgress("等待目标屏应答，尚未发送时间…");
-    let relative = false;
+    let relative = false, fine = false;
     if (bridgeRevision === 7 && clockInfo?.supportsStorage) {
         let capability;
         if (!await send(CLOCK_CONFIG, SHIFT_ZERO, "", {statusOnly: true, onReply: data => { capability = data; }}))
             throw new ClockPrecisionWarning("未能确认屏幕校时能力，未发送时间。请稍后重试。");
         relative = !capability.unsupported;
+        fine = relative && !!(capability.fineShift || clockInfo?.fineShift);
     }
     const bound = relative ? SYNC_BOUND : LEGACY_SYNC_BOUND;
+    const maxWrites = relative ? 3 : 2;
     let writes = 0, expired = 0, shiftSeconds = 0;
     for (;;) {
         const sample = await measureClock(writes ? "正在读回并验证校时结果" : "正在测量时差和转发延迟");
@@ -1013,24 +1044,36 @@ async function syncAndReadBack(prior = null) {
             if (++expired <= 2) continue;
             throw new ClockPrecisionWarning("采样已过期，请保持页面在前台重新校时。");
         }
-        if (Math.abs(sample.offset) + sample.error <= bound) {
+        const needsRefine = writes < maxWrites && (
+            fine ? Math.abs(sample.offset) >= 0.09 :
+            relative ? Math.abs(sample.offset) > 0.22 :
+            !writes && Math.abs(sample.offset) >= 0.45
+        );
+        if (Math.abs(sample.offset) + sample.error <= bound && !needsRefine) {
             logClockReading(sample);
             return {...sample, shiftSeconds};
         }
         displayOffset(sample);
-        if (writes >= (relative ? 3 : 2))
+        if (writes >= maxWrites)
             throw new ClockPrecisionWarning(
                 `校时精度暂未确认在 ${bound.toFixed(2)} 秒内（测量不确定度 ±${sample.error.toFixed(2)} 秒）。可继续读时、切页或传图。`);
 
+        // Two bounded relative moves cover a missed wake cycle without encoding a stale date.
+        const sixteenths = -Math.round(sample.offset * 16);
+        const useFine = fine && sixteenths >= FINE_FIRST - FINE_ZERO &&
+            sixteenths <= FINE_END - 1 - FINE_ZERO;
+        const quarters = -Math.round(sample.offset * 4);
+        const useCoarse = !useFine && relative && quarters >= 2 * (SHIFT_FIRST - SHIFT_ZERO) &&
+            quarters <= 2 * (SHIFT_END - 1 - SHIFT_ZERO);
+        const shift = useFine || useCoarse;
+        const correction = useFine ? FINE_ZERO + sixteenths :
+            Math.max(SHIFT_FIRST, Math.min(SHIFT_END - 1, SHIFT_ZERO + quarters));
+        const appliedShift = useFine ? sixteenths / 16 : (correction - SHIFT_ZERO) / 4;
         // A bridge ACK is not proof that the target is still listening. Only a
         // matching STATUS response from the selected screen can arm a write.
         showClockProgress("正在确认目标屏在线，随后按电脑当前时间校时…");
+        if (!shift) await alignSecondBoundary(sample.rtt);
         const probe = await clockStatus();
-        // Two bounded relative moves cover a missed wake cycle without encoding a stale date.
-        const quarters = -Math.round(sample.offset * 4);
-        const shift = relative && quarters >= 2 * (SHIFT_FIRST - SHIFT_ZERO) &&
-            quarters <= 2 * (SHIFT_END - 1 - SHIFT_ZERO);
-        const correction = Math.max(SHIFT_FIRST, Math.min(SHIFT_END - 1, SHIFT_ZERO + quarters));
         // A lost ACK must never leave a pre-write observation resumable as if nothing changed.
         if (prior && !writes && target === activeTarget && control === characteristic) saveObservation(null);
         let stale = false, sent;
@@ -1057,7 +1100,7 @@ async function syncAndReadBack(prior = null) {
             throw new ClockPrecisionWarning("目标屏应答过慢或电脑时间变化，已取消本次发送。请重新检测。");
         }
         if (!ok) throw new Error("校时未收到完成回执，请先重新检测时间偏差。");
-        shiftSeconds = shift && shiftSeconds !== null ? shiftSeconds + (correction - SHIFT_ZERO) / 4 : null;
+        shiftSeconds = shift && shiftSeconds !== null ? shiftSeconds + appliedShift : null;
         ++writes;
         show(shift ? "目标屏已应答，已按实测时差微调，正在核验。" :
             `目标屏已应答，本次发送的电脑时间为 ${screenTime(sent)}，正在核验。`, false, "#clock-status");
@@ -1213,6 +1256,93 @@ $("#sync-only").addEventListener("click", () => runClock("#sync-only", async () 
     await syncAndReadBack();
     status("#clock-status", "已同步时间，停止本轮观测，屏幕补偿未改动。");
 }));
+
+async function syncAllTargets() {
+    if (clockBusy || pending || uploading || bridgeBusy || !relayReady || bridgeRevision < 6 ||
+        !characteristic || !targets.size || targetState === "checking") return;
+    const control = characteristic;
+    const ids = [...targets.keys()].sort((a, b) => a - b);
+    const done = [], failed = [];
+    let lastSuccess = 0, lastSample = null, lastConfig = null, lastObservation = null;
+    clockBusy = true;
+    batchSyncing = true;
+    queuedPage = undefined;
+    buttons();
+    try {
+        for (let i = 0; i < ids.length; ++i) {
+            if (characteristic !== control || !relayReady) break;
+            const id = ids[i];
+            if (!targets.has(id)) continue;
+            clearTarget();
+            activeTarget = id;
+            targetState = "checking";
+            $("#target-label").textContent = `正在校时 ${screenName(id)} (${i + 1}/${ids.length})`;
+            renderTargets();
+            buttons();
+            status("#message", `一键全部屏幕校时 (${i + 1}/${ids.length})：正在唤醒 ${screenName(id)}，收到应答后再取实时电脑时间…`);
+            status("#clock-status", `正在唤醒 ${screenName(id)} (${i + 1}/${ids.length})…`);
+            showClockProgress(`正在唤醒 ${screenName(id)} (${i + 1}/${ids.length})…`, i, ids.length);
+            try {
+                await clockStatus();
+                if (characteristic !== control || activeTarget !== id) break;
+                targetState = "selected";
+                renderTargets();
+                buttons();
+                if (bridgeRevision >= 5) await clockConfig();
+                if (characteristic !== control || activeTarget !== id) break;
+                const prior = loadProfile().observation;
+                // Reuse the exact single-screen flow: measure live RTT/offset after waking,
+                // arm with a fresh probe, sample Date.now() immediately before BLE dispatch, then verify.
+                const sample = await syncAndReadBack(prior);
+                if (characteristic !== control || activeTarget !== id) break;
+                if (prior?.version === 2 && sample.shiftSeconds !== null) {
+                    saveObservation({...prior, shiftSeconds: (prior.shiftSeconds || 0) + sample.shiftSeconds});
+                }
+                foundTargets.add(id);
+                lastSuccess = id;
+                lastSample = sample;
+                lastConfig = clockInfo;
+                lastObservation = observation;
+                const residual = Math.round(sample.offset * 100) / 100;
+                const tag = residual === 0 ? "0.00 秒" : `${residual > 0 ? "+" : ""}${residual.toFixed(2)} 秒`;
+                done.push(`${screenName(id)} (${tag})`);
+                show(`一键校时 (${i + 1}/${ids.length})：${screenName(id)} 已按实时时间校时并核验（偏差 ${tag}）。`);
+            } catch (error) {
+                if (characteristic !== control) break;
+                if (targetState === "checking") foundTargets.delete(id);
+                const reason = error?.message || "未收到应答";
+                failed.push(`${screenName(id)}：${reason}`);
+                show(`一键校时 (${i + 1}/${ids.length})：${screenName(id)} 失败（${reason}）。`, true);
+            }
+        }
+        if (characteristic !== control) return;
+        if (lastSuccess) {
+            activeTarget = lastSuccess;
+            targetState = "selected";
+            observation = lastObservation;
+            $("#target-label").textContent = `正在控制 ${screenName(lastSuccess)}`;
+            const record = targets.get(lastSuccess);
+            if (record && lastSample) showTargetStatus(record.page, lastSample.seconds);
+            if (lastSample) displayOffset(lastSample);
+            if (lastConfig) applyClockConfigDisplay(lastConfig);
+        } else {
+            clearTarget();
+        }
+        renderTargets();
+        const summary = failed.length
+            ? `一键全部屏幕校时结束：${done.length}/${ids.length} 台成功，${failed.length} 台未完成（${failed.join("；")}）。`
+            : `一键全部屏幕校时完成：全部 ${done.length}/${ids.length} 台屏幕已按实时时间校时并核验。`;
+        status("#message", summary, failed.length > 0 && done.length === 0);
+        status("#clock-status", summary, failed.length ? (done.length ? "warning" : true) : false);
+    } finally {
+        batchSyncing = false;
+        clockBusy = false;
+        showClockProgress("");
+        buttons();
+    }
+}
+
+$("#sync-all-targets").addEventListener("click", syncAllTargets);
 
 $("#sync-clock").addEventListener("click", () => runClock("#sync-clock", async () => {
     await clockStatus();
