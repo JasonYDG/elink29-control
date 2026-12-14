@@ -4,30 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
-  <link rel="stylesheet" href="style.css?v=28">
+  <link rel="stylesheet" href="style.css?v=29">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=34" defer></script>
+  <script src="app.js?v=35" defer></script>
 </head>
 <body>
   <main>
     <header class="masthead">
-      <div class="masthead-top">
-        <p class="eyebrow">STELLAR-L · E-INK RELAY CONSOLE</p>
-        <h1>Stellar-L 无线控制台</h1>
-      </div>
+      <h1>Stellar-L 无线控制台</h1>
       <p class="route" aria-label="通信链路">
-        <strong class="route-node">网页</strong>
-        <span>BLE</span>
-        <strong class="route-node">OM6626</strong>
-        <span>2.4 GHz</span>
-        <strong class="route-node">Stellar-L</strong>
+        网页 <span class="route-sep">BLE</span> OM6626 <span class="route-sep">2.4 GHz</span> Stellar-L
       </p>
     </header>
 
-    <section class="panel">
-      <div class="panel-head">
-        <h2><span class="step-badge">01</span>4.2 寸转发屏</h2>
-      </div>
+    <section>
+      <h2>4.2 寸转发屏</h2>
       <div class="actions">
         <button id="connect" class="primary" hidden>重新连接转发屏</button>
         <button id="scan-bridge" class="primary">选择并连接转发屏</button>
@@ -35,20 +26,24 @@
         <button id="disconnect" hidden>断开连接</button>
       </div>
       <p id="device" class="device-name" hidden></p>
-      <p id="bridge-status" class="status-strip" role="status">在浏览器列表选中 E42-Relay 后，控制台会自动连接。</p>
+      <p id="bridge-status" class="status-line" role="status">在浏览器列表选中 E42-Relay 后，控制台会自动连接。</p>
     </section>
 
-    <section class="panel">
-      <div class="screen-heading panel-head">
-        <h2><span class="step-badge">02</span>我的屏幕 <span id="target-count">0 台</span></h2>
+    <section>
+      <div class="screen-heading">
+        <h2>我的屏幕 <span id="target-count">0 台</span></h2>
         <div class="actions">
           <input id="filter-targets" type="search" aria-label="按编号查找已保存屏幕" placeholder="按编号查找" hidden>
-          <button id="sync-all-targets" class="warm-accent" hidden disabled>一键全部屏幕校时</button>
+          <button id="sync-all-targets" class="btn-outline" hidden disabled>一键全部屏幕校时</button>
           <button id="scan-target" class="primary" aria-describedby="low-power-help" disabled>搜索附近屏幕</button>
         </div>
       </div>
-      <p id="message" class="status-strip" role="status">连接 4.2 寸后即可搜索。</p>
-      <p id="low-power-help" class="clock-help">已保存的屏幕可直接选用或一键全部校时，无需重复搜索。逐台校时均在收到目标屏实机应答后再采集当前电脑时间。R7 搜索约需 65 秒；低功耗屏首次应答约需 44–47 秒。</p>
+      <p id="message" class="status-line" role="status">连接 4.2 寸后即可搜索。</p>
+      <div id="fleet-sync-panel" class="inline-progress" hidden>
+        <p id="fleet-sync-text"></p>
+        <progress id="fleet-sync-bar" value="0" max="1" aria-label="批量校时进度"></progress>
+      </div>
+      <p id="low-power-help" class="clock-help">已保存的屏幕可直接选用或一键全部校时，无需重复搜索。逐台校时均在收到目标屏实机应答后再采集当前电脑时间。R7 搜索约需 65 秒，低功耗屏首次应答约需 44–47 秒。</p>
       <div id="target-fleet" class="screen-list" aria-label="已保存的 2.9 寸屏幕" hidden></div>
       <p id="target-empty" hidden>没有匹配的已保存屏幕。</p>
       <template id="target-card">
@@ -82,10 +77,8 @@
       <p id="target-help">先连接转发屏，再搜索并选用 2.9 寸屏。</p>
     </section>
 
-    <section class="panel">
-      <div class="panel-head">
-        <h2><span class="step-badge">03</span>时钟与刷新</h2>
-      </div>
+    <section>
+      <h2>时钟与刷新</h2>
       <dl class="metric-grid">
         <div><dt>相对电脑时间</dt><dd id="clock-offset">—</dd></div>
         <div><dt>采样质量</dt><dd id="clock-quality">—</dd></div>
@@ -94,7 +87,8 @@
         <div><dt>走时补偿</dt><dd id="rate-current">—</dd></div>
         <div><dt>观测到的每日偏差</dt><dd id="daily-drift">—</dd></div>
       </dl>
-      <div class="control-block">
+
+      <div class="sub-section">
         <div class="image-options">
           <label>校准观测时长
             <select id="observe-minutes" disabled>
@@ -107,12 +101,13 @@
           <button id="read-clock" disabled>检测时间偏差</button>
         </div>
         <p class="clock-help">每次选用屏幕或一键全部校时，都会先唤醒屏幕、多次测量通信延迟，再按发送瞬间实时时间校时并读回核对，同时保留已保存的走时补偿。「仅同步时间」会结束观测。</p>
-        <div id="clock-progress-panel" hidden>
+        <div id="clock-progress-panel" class="inline-progress" hidden>
           <p id="clock-observation"></p>
           <progress id="clock-progress" aria-label="校准进度" aria-describedby="clock-observation"></progress>
         </div>
       </div>
-      <div class="control-block">
+
+      <div class="sub-section">
         <form id="manual-rate-form" class="image-options" novalidate>
           <label>手动补偿
             <input id="manual-rate" type="number" step="any" placeholder="例如 12.5" aria-describedby="manual-rate-help" disabled>
@@ -124,7 +119,8 @@
         </form>
         <p id="manual-rate-help" class="clock-help">时钟偏快填正数，偏慢填负数。填 0 可恢复默认速率。</p>
       </div>
-      <div class="control-block">
+
+      <div class="sub-section">
         <div id="legacy-refresh" class="image-options">
           <label>定时全刷
             <select id="refresh-interval" aria-describedby="refresh-power-help">
@@ -138,13 +134,12 @@
         </div>
         <p id="refresh-power-help" class="clock-help" hidden>全刷越频繁，耗电越多。网页关闭后，设备仍会按所选间隔运行。手动切页会立即刷新。</p>
       </div>
-      <p id="clock-status" class="status-strip" role="status">选用 2.9 寸屏后自动校时。</p>
+
+      <p id="clock-status" class="status-line" role="status">选用 2.9 寸屏后自动校时。</p>
     </section>
 
-    <section id="image-section" class="panel">
-      <div class="panel-head">
-        <h2><span class="step-badge">04</span>传图到 2.9 寸</h2>
-      </div>
+    <section id="image-section">
+      <h2>传图到 2.9 寸</h2>
       <p id="image-help">连接 R3 转发屏并选用 2.9 寸屏后即可上传。</p>
       <div class="image-options">
         <label for="image-layout">显示方式<select id="image-layout"><option value="3">全屏图片</option><option value="6">图片日历</option></select></label>
@@ -158,21 +153,17 @@
       </div>
       <progress id="upload-progress" value="0" max="1" aria-label="传图进度" hidden></progress>
       <p id="upload-metrics" hidden></p>
-      <p id="upload-status" class="status-strip" role="status"></p>
+      <p id="upload-status" class="status-line" role="status"></p>
     </section>
 
-    <section id="api-section" class="panel">
-      <div class="panel-head">
-        <h2><span class="step-badge">05</span>API 数据推送</h2>
-      </div>
-      <p id="api-status" class="status-strip" role="status">使用本机控制台启动 API，再连接并选用目标屏。</p>
+    <section id="api-section">
+      <h2>API 数据推送</h2>
+      <p id="api-status" class="status-line" role="status">使用本机控制台启动 API，再连接并选用目标屏。</p>
       <button id="copy-api" class="target-controls" hidden>复制 PowerShell 示例</button>
     </section>
 
-    <section class="panel">
-      <div class="panel-head">
-        <h2><span class="step-badge">06</span>通信回执</h2>
-      </div>
+    <section>
+      <h2>通信回执</h2>
       <ol id="log" aria-label="转发回执" aria-live="polite"></ol>
     </section>
   </main>
