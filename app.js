@@ -62,6 +62,7 @@ const $ = selector => document.querySelector(selector);
 let device, characteristic, pending;
 let relayReady = false;
 let bridgeRevision = 0;
+let bridgePreemptsDiscover = false;
 let bridgeBusy = false;
 let bridgeOpening;
 let targetState = "missing";
@@ -349,7 +350,8 @@ function replyTimedOut() {
     const job = pending;
     if (!job) return;
     if (job.op === DISCOVER) {
-        finishSearch(true);
+        if (job.onDiscover) complete("", true);
+        else finishSearch(true);
         return;
     }
     const canConfirm = !job.writing && !job.statusOnly && targetState === "selected" && (job.op === 1 || job.op === SET_PAGE);
@@ -422,7 +424,10 @@ function notified(event) {
         if (bytes[11] === 0 && !pending.statusOnly && pending.op < IMAGE_START) show(pending.op === 0 ? "4.2 寸正在搜索，等待目标屏回执。" : "4.2 寸已接收，等待 2.9 寸屏回执。", false, pending.output);
         else if (bytes[11] === 4) complete("4.2 寸正在刷新或转发。等它空闲后再试。", true);
         else if (bytes[11] === 5) replyTimedOut();
-        else if (bytes[11] === 6 && pending.op === DISCOVER) finishSearch();
+        else if (bytes[11] === 6 && pending.op === DISCOVER) {
+            if (pending.onDiscover) complete();
+            else finishSearch();
+        }
         return;
     }
     if (!(bytes[2] & 0x80) || bytes[13] !== 0x29) return;
@@ -434,7 +439,13 @@ function notified(event) {
     const page = bytes[12] & 0xf;
     if (pending.op === DISCOVER) {
         const discovered = raw.byteLength === 20 ? id : bytes[12] >>> 4;
-        if (bytes[11] !== 1 || !validTarget(discovered) || foundTargets.has(discovered)) return;
+        if (bytes[11] !== 1 || !validTarget(discovered)) return;
+        if (pending.onDiscover) {
+            rememberTarget(discovered, page);
+            if (pending.onDiscover(discovered, page)) complete();
+            return;
+        }
+        if (foundTargets.has(discovered)) return;
         rememberTarget(discovered, page);
         status("#message", `本次已发现 ${foundTargets.size} 台，仍在搜索…`);
         buttons();
@@ -504,6 +515,8 @@ function validateBridgeConfig(config) {
 function applyBridgeConfig(config) {
     const wasAddressed = bridgeRevision >= 6;
     bridgeRevision = config.getUint8(13);
+    const relayCaps = config.getUint8(8);
+    bridgePreemptsDiscover = bridgeRevision === 7 && relayCaps !== 0xff && !!(relayCaps & 1);
     relayReady = bridgeRevision >= 2 && bridgeRevision <= 7;
     if (!relayReady || wasAddressed !== (bridgeRevision >= 6)) {
         clearTarget();
@@ -523,7 +536,8 @@ function applyBridgeConfig(config) {
     if (targetState === "missing") {
         status("#message", relayReady ? "可通过 4.2 寸搜索目标屏。" : "4.2 寸需更新到 R2 才能搜索目标屏。");
     }
-    show(relayReady ? "4.2 寸蓝牙已连接 · 转发固件 R" + bridgeRevision + "。" :
+    show(relayReady ? "4.2 寸蓝牙已连接 · 转发固件 R" + bridgeRevision +
+        (bridgePreemptsDiscover ? "（并发校时）" : "") + "。" :
         "4.2 寸蓝牙已连接。请安装支持转发的固件。", !relayReady, "#bridge-status");
 }
 
@@ -532,6 +546,7 @@ function clearBridge(message = "蓝牙连接已断开，本次操作未确认。
     characteristic = null;
     relayReady = false;
     bridgeRevision = 0;
+    bridgePreemptsDiscover = false;
     clearTarget();
     foundTargets.clear();
     batchStates.clear();
@@ -657,7 +672,7 @@ $("#check-bridge").addEventListener("click", async () => {
     if (reconnect) openBridge({reconnecting: true});
 });
 
-function send(op, argument, message, {token, pixels, confirm, statusOnly, onReply, target = activeTarget} = {}) {
+function send(op, argument, message, {token, pixels, confirm, statusOnly, onReply, onDiscover, target = activeTarget} = {}) {
     if (!characteristic || !relayReady || bridgeBusy || pending) return Promise.resolve(false);
     const fleet = bridgeRevision === 7;
     const addressed = bridgeRevision === 6;
@@ -672,7 +687,7 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
     return new Promise(resolve => {
         const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : fleet && op === DISCOVER ? 74000 : 60000);
         const job = pending = {op, wireOp, token, timer, resolve, target,
-            confirm, statusOnly, onReply, output, writing: true};
+            confirm, statusOnly, onReply, onDiscover, output, writing: true};
         buttons();
         if (message) show(message, false, output, target);
         const control = characteristic;
@@ -1304,15 +1319,29 @@ $("#sync-only").addEventListener("click", () => runClock("#sync-only", async () 
         : "已同步时间，停止本轮观测，屏幕补偿未改动。");
 }));
 
+async function waitForAnyRemaining(remaining) {
+    let matched = 0;
+    await send(DISCOVER, 0, "", {
+        statusOnly: true,
+        onDiscover(id) {
+            if (matched || !remaining.has(id)) return false;
+            matched = id;
+            return true;
+        },
+    });
+    return matched;
+}
+
 async function syncAllTargets() {
     if (clockBusy || pending || uploading || bridgeBusy || !relayReady || bridgeRevision < 6 ||
         !characteristic || !targets.size || targetState === "checking") return;
     const control = characteristic;
     const ids = [...targets.keys()].sort((a, b) => a - b);
+    const remaining = new Set(ids);
     const done = [], failed = [];
     let lastSuccess = 0, lastSample = null, lastConfig = null, lastObservation = null;
     batchStates.clear();
-    for (const id of ids) batchStates.set(id, "等待校时");
+    for (const id of ids) batchStates.set(id, bridgePreemptsDiscover && ids.length > 1 ? "并发守候中" : "等待校时");
     clockBusy = true;
     batchSyncing = true;
     batchDone = 0;
@@ -1322,21 +1351,55 @@ async function syncAllTargets() {
     renderTargets();
     buttons();
     try {
-        for (let i = 0; i < ids.length; ++i) {
+        while (remaining.size) {
             if (characteristic !== control || !relayReady) break;
-            const id = ids[i];
+            let id = 0;
+            let wokenByDiscover = false;
+            if (bridgePreemptsDiscover && remaining.size > 1) {
+                batchStepLabel = `并发守候 · 剩余 ${remaining.size}/${ids.length} 台`;
+                for (const rid of remaining) batchStates.set(rid, "并发守候中");
+                renderTargets();
+                buttons();
+                status("#message", `并发校时中（已完成 ${done.length}/${ids.length} 台）：同时等待剩余 ${remaining.size} 台屏幕唤醒，谁先应答立即先校…`);
+                status("#clock-status", `正在并发守候剩余 ${remaining.size} 台屏幕唤醒…`);
+                showClockProgress(`等待任意一台未校时屏幕应答（剩余 ${remaining.size} 台）…`, batchDone, ids.length);
+                id = await waitForAnyRemaining(remaining);
+                if (characteristic !== control || !relayReady) break;
+                if (!id) {
+                    for (const rid of remaining) {
+                        foundTargets.delete(rid);
+                        batchDone++;
+                        batchStates.set(rid, "未完成");
+                        failed.push(`${screenName(rid)}：未收到应答`);
+                        show(`并发校时：${screenName(rid)} 在本轮守候内未应答。`, true);
+                    }
+                    remaining.clear();
+                    renderTargets();
+                    break;
+                }
+                remaining.delete(id);
+                wokenByDiscover = true;
+            } else {
+                id = remaining.values().next().value;
+                remaining.delete(id);
+            }
             if (!targets.has(id)) continue;
+            const stepNum = done.length + failed.length + 1;
             clearTarget();
             activeTarget = id;
             targetState = "checking";
-            batchStepLabel = `第 ${i + 1}/${ids.length} 台 · ${screenName(id)}`;
-            batchStates.set(id, "正在唤醒");
-            $("#target-label").textContent = `正在校时 ${screenName(id)} (${i + 1}/${ids.length})`;
+            batchStepLabel = `第 ${stepNum}/${ids.length} 台 · ${screenName(id)}`;
+            batchStates.set(id, wokenByDiscover ? "已唤醒 · 校时中" : "正在唤醒");
+            $("#target-label").textContent = `正在校时 ${screenName(id)} (${stepNum}/${ids.length})`;
             renderTargets();
             buttons();
-            status("#message", `一键全部屏幕校时 (${i + 1}/${ids.length})：正在唤醒 ${screenName(id)}，收到应答后再取实时电脑时间…`);
-            status("#clock-status", `正在唤醒 ${screenName(id)} (${i + 1}/${ids.length})…`);
-            showClockProgress("正在唤醒目标屏，等待首次应答…", i, ids.length);
+            status("#message", wokenByDiscover
+                ? `并发校时 (${stepNum}/${ids.length})：${screenName(id)} 已唤醒，正在立即抢占校时…`
+                : `一键全部屏幕校时 (${stepNum}/${ids.length})：正在唤醒 ${screenName(id)}，收到应答后再取实时电脑时间…`);
+            status("#clock-status", wokenByDiscover
+                ? `${screenName(id)} 已唤醒，正在校时 (${stepNum}/${ids.length})…`
+                : `正在唤醒 ${screenName(id)} (${stepNum}/${ids.length})…`);
+            showClockProgress(wokenByDiscover ? "目标屏已唤醒，正在建立单播校时…" : "正在唤醒目标屏，等待首次应答…", batchDone, ids.length);
             try {
                 await clockStatus();
                 if (characteristic !== control || activeTarget !== id) break;
@@ -1366,20 +1429,20 @@ async function syncAllTargets() {
                 lastConfig = clockInfo;
                 lastObservation = observation;
                 const tag = formatResidual(sample.offset);
-                batchDone = i + 1;
+                batchDone = done.length + failed.length + 1;
                 batchStates.set(id, `已校时 · ${tag}`);
                 done.push(`${screenName(id)} (${tag})`);
                 renderTargets();
-                show(`一键校时 (${i + 1}/${ids.length})：${screenName(id)} 已按实时时间校时并核验（偏差 ${tag}）。`);
+                show(`一键校时 (${stepNum}/${ids.length})：${screenName(id)} 已按实时时间校时并核验（偏差 ${tag}）。`);
             } catch (error) {
                 if (characteristic !== control) break;
                 if (targetState === "checking") foundTargets.delete(id);
                 const reason = error?.message || "未收到应答";
-                batchDone = i + 1;
+                batchDone = done.length + failed.length + 1;
                 batchStates.set(id, "未完成");
                 failed.push(`${screenName(id)}：${reason}`);
                 renderTargets();
-                show(`一键校时 (${i + 1}/${ids.length})：${screenName(id)} 失败（${reason}）。`, true);
+                show(`一键校时 (${stepNum}/${ids.length})：${screenName(id)} 失败（${reason}）。`, true);
             }
         }
         if (characteristic !== control) return;
