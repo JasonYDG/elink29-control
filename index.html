@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
-  <link rel="stylesheet" href="style.css?v=29">
+  <link rel="stylesheet" href="style.css?v=30">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=36" defer></script>
+  <script src="app.js?v=37" defer></script>
 </head>
 <body>
   <main>
@@ -75,6 +75,62 @@
       </div>
       <p id="page-status" role="status"></p>
       <p id="target-help">先连接转发屏，再搜索并选用 2.9 寸屏。</p>
+    </section>
+
+    <section id="fleet-auto-section">
+      <div class="screen-heading">
+        <h2>自动轮询校准与参数档案</h2>
+        <div class="actions">
+          <button id="auto-toggle" class="primary" disabled>开启自动校准</button>
+          <button id="auto-run-now" disabled>立即检测一轮</button>
+        </div>
+      </div>
+      <div class="image-options">
+        <label>检测周期
+          <select id="auto-interval">
+            <option value="60">每 1 小时</option>
+            <option value="180" selected>每 3 小时（推荐）</option>
+            <option value="360">每 6 小时</option>
+          </select>
+        </label>
+        <label>稳定判定时长
+          <select id="auto-stable-hours">
+            <option value="12">连续 12 小时</option>
+            <option value="24" selected>连续 24 小时（推荐）</option>
+            <option value="48">连续 48 小时</option>
+          </select>
+        </label>
+      </div>
+      <p id="auto-status" class="status-line" role="status">保持网页开启并连接转发屏，可按周期自动检测全部屏幕走时误差、更新屏内补偿参数，直到连续稳定后自动归档。</p>
+      <p id="auto-countdown" class="clock-help" hidden></p>
+
+      <div class="sub-section vault-section">
+        <div class="vault-head">
+          <h3>本地校时参数档案 <span id="vault-count">0 条</span></h3>
+          <div class="actions">
+            <button id="vault-restore-all" class="btn-outline" disabled>一键恢复全部参数</button>
+            <button id="vault-export" disabled>导出 JSON</button>
+            <button id="vault-import-btn" type="button">导入 JSON</button>
+            <input id="vault-import" type="file" accept="application/json" hidden>
+          </div>
+        </div>
+        <p class="clock-help">屏幕备注名与已验证的走时补偿保存在本机浏览器缓存中。屏幕升级固件或重置后，可直接按编号一键写回补偿参数并校时。</p>
+        <div class="vault-wrap">
+          <table id="vault-table" class="vault-table" hidden>
+            <thead>
+              <tr>
+                <th>屏幕 / 备注名</th>
+                <th>补偿参数</th>
+                <th>实测日漂移</th>
+                <th>校准状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="vault-body"></tbody>
+          </table>
+          <p id="vault-empty" class="clock-help">尚无已保存的校时参数。开启自动校准或写入补偿后会自动记录。</p>
+        </div>
+      </div>
     </section>
 
     <section>

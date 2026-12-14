@@ -397,6 +397,134 @@ dd {
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.sub-section:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.vault-section {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 0;
+}
+
+.vault-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.vault-head h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 14px;
+}
+
+#vault-count {
+  margin-left: 6px;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.vault-wrap {
+  margin-top: 10px;
+  overflow-x: auto;
+}
+
+.vault-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.vault-table th, .vault-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+}
+
+.vault-table th {
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--surface-muted);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.vault-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.vault-id {
+  display: block;
+  font-weight: 650;
+  color: var(--ink);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+.vault-alias {
+  width: 112px;
+  min-height: 28px;
+  margin-top: 4px;
+  padding: 3px 7px;
+  font-size: 12.5px;
+}
+
+.vault-param {
+  white-space: nowrap;
+}
+
+.vault-sub {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.vault-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.vault-tag.stable {
+  background: #edf5ea;
+  border-color: #c2d9b8;
+  color: #365c29;
+}
+
+.vault-tag.tuning {
+  background: var(--accent-tint);
+  border-color: #dbb9a6;
+  color: var(--accent-hover);
+}
+
+.vault-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.vault-actions button {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
 .sub-section .image-options { margin-top: 0; }
 
 .image-options {

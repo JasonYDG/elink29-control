@@ -69,6 +69,20 @@ let targetState = "missing";
 const targets = new Map();
 const foundTargets = new Set();
 const LAST_RELAY = "stellar-last-relay";
+const VAULT_KEY = "stellar-calibration-vault:v1";
+const AUTO_CAL_KEY = "stellar-auto-cal:v1";
+const AUTO_INTERVAL_OPTIONS = [60, 180, 360];
+const AUTO_STABLE_OPTIONS = [12, 24, 48];
+const calibrationVault = new Map();
+let autoCal = {
+    enabled: false,
+    intervalMinutes: 180,
+    stableHours: 24,
+    nextRoundAt: 0,
+    roundCount: 0,
+    lastRunAt: 0,
+};
+let wakeLockSentinel = null;
 let directoryBridge = "";
 let scanFinished = false;
 let storageUnavailable = false;
@@ -160,6 +174,36 @@ function buttons() {
     $("#sync-all-targets").hidden = !targets.size;
     $("#sync-all-targets").disabled = !ready || bridgeRevision < 6 || !targets.size;
     $("#sync-all-targets").textContent = batchSyncing ? `正在校时 (${Math.min(batchDone + 1, batchTotal)}/${batchTotal})…` : "一键全部屏幕校时";
+    const fleetCalReady = ready && bridgeRevision >= 6 && targets.size > 0;
+    const autoToggle = $("#auto-toggle");
+    if (autoToggle) {
+        autoToggle.disabled = !autoCal.enabled && !fleetCalReady;
+        autoToggle.textContent = autoCal.enabled ? "停止自动校准" : "开启自动校准";
+        autoToggle.classList.toggle("primary", !autoCal.enabled);
+    }
+    const autoRunNow = $("#auto-run-now");
+    if (autoRunNow) autoRunNow.disabled = !fleetCalReady;
+    const autoInterval = $("#auto-interval");
+    if (autoInterval) autoInterval.disabled = batchSyncing;
+    const autoStable = $("#auto-stable-hours");
+    if (autoStable) autoStable.disabled = batchSyncing;
+    const vaultRestorable = restorableVaultIds();
+    const restoreAllBtn = $("#vault-restore-all");
+    if (restoreAllBtn) restoreAllBtn.disabled = !ready || bridgeRevision < 6 || !vaultRestorable.length;
+    const exportBtn = $("#vault-export");
+    if (exportBtn) exportBtn.disabled = !calibrationVault.size;
+    const vaultBody = $("#vault-body");
+    if (vaultBody) {
+        for (const button of vaultBody.querySelectorAll("[data-vault-apply]")) {
+            const id = Number(button.dataset.vaultApply);
+            const entry = calibrationVault.get(id);
+            button.disabled = !ready || bridgeRevision < 6 || !entry || !Number.isInteger(entry.period);
+        }
+        for (const button of vaultBody.querySelectorAll("[data-vault-delete]")) {
+            button.disabled = batchSyncing;
+        }
+    }
+    updateAutoCountdown();
     $("#target-result").hidden = targetState === "missing";
     $("#use-target").hidden = bridgeRevision >= 6 || targetState !== "found";
     $("#use-target").disabled = !ready || targetState !== "found";
@@ -384,9 +428,15 @@ function identityHex(id) {
     return id.toString(16).padStart(8, "0");
 }
 
-function screenName(id) {
+function screenCode(id) {
     if (!fleetDirectory()) return `Stellar-L ${String(id).padStart(2, "0")}`;
     return "L" + identityHex(id).slice(-4).toUpperCase();
+}
+
+function screenName(id) {
+    const code = screenCode(id);
+    const alias = calibrationVault.get(id)?.alias?.trim();
+    return alias ? `${code} (${alias})` : code;
 }
 
 function finishSearch(timedOut = false) {
@@ -1232,6 +1282,14 @@ async function saveClockRate(period, days) {
         throw new Error("屏幕尚未确认保存走时补偿。");
     saveObservation(null);
     saveProfile({days});
+    if (activeTarget) {
+        upsertVaultEntry(activeTarget, {
+            period,
+            residualDrift: days === null ? null : 0,
+            status: days === null ? "saved" : "observing",
+            baseline: null,
+        });
+    }
     displayDailyDrift(days);
     try {
         const sample = await syncAndReadBack();
@@ -1477,6 +1535,843 @@ async function syncAllTargets() {
 
 $("#sync-all-targets").addEventListener("click", syncAllTargets);
 
+function periodMetrics(period) {
+    if (!Number.isInteger(period)) return {ppm: null, secPerDay: null};
+    const ratio = period / RATE_NOMINAL - 1;
+    return {
+        ppm: Math.round(ratio * 1000000),
+        secPerDay: Math.round(ratio * 86400 * 10) / 10,
+    };
+}
+
+function loadVault() {
+    calibrationVault.clear();
+    try {
+        const raw = JSON.parse(localStorage.getItem(VAULT_KEY));
+        if (!Array.isArray(raw)) return;
+        for (const item of raw) {
+            if (!item || !Number.isInteger(item.id) || item.id <= 0 || item.id > 0xffffffff) continue;
+            const period = Number.isInteger(item.period) && Math.abs(item.period - RATE_NOMINAL) <= RATE_LIMIT
+                ? item.period : null;
+            const metrics = periodMetrics(period);
+            calibrationVault.set(item.id, {
+                id: item.id,
+                code: typeof item.code === "string" && item.code ? item.code : "L" + identityHex(item.id).slice(-4).toUpperCase(),
+                alias: typeof item.alias === "string" ? item.alias.slice(0, 24) : "",
+                period,
+                ppm: metrics.ppm,
+                secPerDay: metrics.secPerDay,
+                residualDrift: Number.isFinite(item.residualDrift) ? item.residualDrift : null,
+                verifiedHours: Number.isFinite(item.verifiedHours) ? Math.max(0, item.verifiedHours) : 0,
+                status: ["stabilized", "tuning", "observing", "saved"].includes(item.status) ? item.status : "saved",
+                updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
+                baseline: item.baseline && typeof item.baseline === "object" ? item.baseline : null,
+                rounds: Number.isInteger(item.rounds) && item.rounds >= 0 ? item.rounds : 0,
+            });
+        }
+    } catch { /* Ignore corrupted local cache. */ }
+}
+
+function saveVault() {
+    try {
+        localStorage.setItem(VAULT_KEY, JSON.stringify([...calibrationVault.values()]));
+        storageUnavailable = false;
+    } catch { storageUnavailable = true; }
+}
+
+function upsertVaultEntry(id, patch = {}) {
+    if (!Number.isInteger(id) || id <= 0) return null;
+    const prev = calibrationVault.get(id) || {
+        id,
+        code: screenCode(id),
+        alias: "",
+        period: null,
+        ppm: null,
+        secPerDay: null,
+        residualDrift: null,
+        verifiedHours: 0,
+        status: "observing",
+        updatedAt: Date.now(),
+        baseline: null,
+        rounds: 0,
+    };
+    const next = {...prev, ...patch, id, code: patch.code || prev.code || screenCode(id), updatedAt: Date.now()};
+    if (Number.isInteger(next.period) && Math.abs(next.period - RATE_NOMINAL) <= RATE_LIMIT) {
+        const metrics = periodMetrics(next.period);
+        next.ppm = metrics.ppm;
+        next.secPerDay = metrics.secPerDay;
+    } else if (next.period === null) {
+        next.ppm = null;
+        next.secPerDay = null;
+    }
+    calibrationVault.set(id, next);
+    saveVault();
+    renderVault();
+    renderTargets();
+    return next;
+}
+
+function restorableVaultIds() {
+    return [...calibrationVault.values()]
+        .filter(entry => Number.isInteger(entry.period) && Math.abs(entry.period - RATE_NOMINAL) <= RATE_LIMIT &&
+            validTarget(entry.id) && (targets.size ? targets.has(entry.id) : true))
+        .map(entry => entry.id)
+        .sort((a, b) => a - b);
+}
+
+function vaultStatusLabel(entry) {
+    const hrs = entry.verifiedHours ? ` · ${entry.verifiedHours.toFixed(1)}h` : "";
+    switch (entry.status) {
+    case "stabilized": return {text: `已稳定${hrs}`, cls: "stable"};
+    case "tuning": return {text: `调校中${hrs}`, cls: "tuning"};
+    case "observing": return {text: `观测中${hrs}`, cls: ""};
+    default: return {text: "已缓存", cls: ""};
+    }
+}
+
+function renderVault() {
+    const body = $("#vault-body");
+    const table = $("#vault-table");
+    const empty = $("#vault-empty");
+    const count = $("#vault-count");
+    if (!body || !table || !empty) return;
+    const entries = [...calibrationVault.values()].sort((a, b) => a.id - b.id);
+    if (count) count.textContent = `${entries.length} 条`;
+    if (!entries.length) {
+        body.replaceChildren();
+        table.hidden = true;
+        empty.hidden = false;
+        return;
+    }
+    table.hidden = false;
+    empty.hidden = true;
+    const frag = document.createDocumentFragment();
+    for (const entry of entries) {
+        const tr = document.createElement("tr");
+
+        const tdName = document.createElement("td");
+        const codeSpan = document.createElement("span");
+        codeSpan.className = "vault-id";
+        codeSpan.textContent = entry.code || screenCode(entry.id);
+        const aliasInput = document.createElement("input");
+        aliasInput.type = "text";
+        aliasInput.className = "vault-alias";
+        aliasInput.placeholder = "添加备注名";
+        aliasInput.maxLength = 24;
+        aliasInput.value = entry.alias || "";
+        aliasInput.dataset.vaultAlias = String(entry.id);
+        aliasInput.setAttribute("aria-label", `${codeSpan.textContent} 备注名`);
+        tdName.append(codeSpan, aliasInput);
+
+        const tdParam = document.createElement("td");
+        tdParam.className = "vault-param";
+        if (Number.isInteger(entry.period)) {
+            const sign = entry.ppm > 0 ? "+" : "";
+            const daySign = entry.secPerDay > 0 ? "+" : "";
+            tdParam.textContent = `${entry.period} (${sign}${entry.ppm} ppm)`;
+            const sub = document.createElement("span");
+            sub.className = "vault-sub";
+            sub.textContent = `约 ${daySign}${entry.secPerDay.toFixed(1)} 秒/天`;
+            tdParam.append(sub);
+        } else {
+            tdParam.textContent = "—";
+        }
+
+        const tdDrift = document.createElement("td");
+        if (Number.isFinite(entry.residualDrift)) {
+            const rounded = Math.round(entry.residualDrift * 10) / 10;
+            tdDrift.textContent = rounded === 0 ? "0.0 秒/天" :
+                `${rounded > 0 ? "快" : "慢"} ${Math.abs(rounded).toFixed(1)} 秒/天`;
+        } else {
+            tdDrift.textContent = "—";
+        }
+
+        const tdStatus = document.createElement("td");
+        const badge = vaultStatusLabel(entry);
+        const tag = document.createElement("span");
+        tag.className = "vault-tag" + (badge.cls ? " " + badge.cls : "");
+        tag.textContent = badge.text;
+        const when = document.createElement("span");
+        when.className = "vault-sub";
+        when.textContent = new Date(entry.updatedAt).toLocaleString();
+        tdStatus.append(tag, when);
+
+        const tdActions = document.createElement("td");
+        const wrap = document.createElement("div");
+        wrap.className = "vault-actions";
+        const applyBtn = document.createElement("button");
+        applyBtn.type = "button";
+        applyBtn.textContent = "写入此屏";
+        applyBtn.dataset.vaultApply = String(entry.id);
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.textContent = "删除";
+        delBtn.dataset.vaultDelete = String(entry.id);
+        wrap.append(applyBtn, delBtn);
+        tdActions.append(wrap);
+
+        tr.append(tdName, tdParam, tdDrift, tdStatus, tdActions);
+        frag.append(tr);
+    }
+    body.replaceChildren(frag);
+}
+
+function loadAutoCal() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(AUTO_CAL_KEY));
+        if (saved && typeof saved === "object") {
+            autoCal.enabled = !!saved.enabled;
+            if (AUTO_INTERVAL_OPTIONS.includes(Number(saved.intervalMinutes)))
+                autoCal.intervalMinutes = Number(saved.intervalMinutes);
+            if (AUTO_STABLE_OPTIONS.includes(Number(saved.stableHours)))
+                autoCal.stableHours = Number(saved.stableHours);
+            autoCal.nextRoundAt = Number.isFinite(saved.nextRoundAt) ? saved.nextRoundAt : 0;
+            autoCal.roundCount = Number.isInteger(saved.roundCount) && saved.roundCount >= 0 ? saved.roundCount : 0;
+            autoCal.lastRunAt = Number.isFinite(saved.lastRunAt) ? saved.lastRunAt : 0;
+        }
+    } catch { /* Use defaults. */ }
+    const intervalEl = $("#auto-interval");
+    if (intervalEl) intervalEl.value = String(autoCal.intervalMinutes);
+    const stableEl = $("#auto-stable-hours");
+    if (stableEl) stableEl.value = String(autoCal.stableHours);
+}
+
+function saveAutoCal() {
+    try { localStorage.setItem(AUTO_CAL_KEY, JSON.stringify(autoCal)); }
+    catch { storageUnavailable = true; }
+}
+
+async function syncWakeLock() {
+    if (!navigator.wakeLock?.request) return;
+    if (autoCal.enabled) {
+        if (!wakeLockSentinel) {
+            try {
+                wakeLockSentinel = await navigator.wakeLock.request("screen");
+                wakeLockSentinel.addEventListener?.("release", () => { wakeLockSentinel = null; });
+            } catch { /* Wake lock is best-effort. */ }
+        }
+    } else if (wakeLockSentinel) {
+        try { await wakeLockSentinel.release(); } catch { /* Ignore release error. */ }
+        wakeLockSentinel = null;
+    }
+}
+
+function formatDuration(ms) {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const hours = Math.floor(totalSec / 3600);
+    const minutes = Math.floor((totalSec % 3600) / 60);
+    const seconds = totalSec % 60;
+    if (hours) return `${hours} 小时 ${String(minutes).padStart(2, "0")} 分`;
+    if (minutes) return `${minutes} 分 ${String(seconds).padStart(2, "0")} 秒`;
+    return `${seconds} 秒`;
+}
+
+function updateAutoCountdown() {
+    const el = $("#auto-countdown");
+    if (!el) return;
+    if (!autoCal.enabled) {
+        el.hidden = true;
+        el.textContent = "";
+        return;
+    }
+    const ids = [...targets.keys()];
+    const stableCount = ids.filter(id => calibrationVault.get(id)?.status === "stabilized").length;
+    el.hidden = false;
+    if (batchSyncing) {
+        el.textContent = `自动校准正在执行第 ${autoCal.roundCount + 1} 轮 · 已稳定 ${stableCount}/${ids.length} 台`;
+        return;
+    }
+    if (!relayReady || !characteristic) {
+        el.textContent = `自动校准已开启（已稳定 ${stableCount}/${ids.length} 台），等待 4.2 寸蓝牙连接后自动恢复…`;
+        return;
+    }
+    const remain = autoCal.nextRoundAt ? Math.max(0, autoCal.nextRoundAt - Date.now()) : 0;
+    el.textContent = remain
+        ? `自动校准运行中 · 已完成 ${autoCal.roundCount} 轮 · 已稳定 ${stableCount}/${ids.length} 台 · 下次检测：${formatDuration(remain)}后`
+        : `自动校准运行中 · 已稳定 ${stableCount}/${ids.length} 台 · 即将开始下一轮检测…`;
+}
+
+function evaluateAutoDrift({baseline, sample, config, health, stableHours = autoCal.stableHours}) {
+    const currentPeriod = config.period;
+    const healthKey = clockHealthKey(health);
+    const healthy = !!healthKey && health.supplyMv >= 2600 && health.rxMv >= 2600;
+    if (!healthy) {
+        return {action: "reset", reason: "电压偏低或复位状态未确认"};
+    }
+    const canCompare = baseline && baseline.period === currentPeriod &&
+        baseline.healthKey === healthKey && baseline.zone === sample.zone &&
+        sample.at > baseline.at && sample.at - baseline.at <= 7 * DAY_MS &&
+        Number.isFinite(baseline.offset) && Number.isFinite(baseline.error);
+    if (!canCompare) {
+        return {action: "baseline", reason: baseline ? "屏内参数或复位状态变化，重建基线" : "建立首轮观测基线"};
+    }
+    const dtSeconds = (sample.at - baseline.at) / 1000;
+    const elapsedHours = dtSeconds / 3600;
+    if (dtSeconds < 1800) {
+        return {action: "wait", elapsedHours, reason: "距基线不足 30 分钟，继续累计"};
+    }
+    const driftSeconds = (sample.offset - baseline.offset) - (baseline.shiftSeconds || 0);
+    const slope = driftSeconds / dtSeconds;
+    const dailyDrift = slope * 86400;
+    const uncertainty = (sample.error + baseline.error) / dtSeconds;
+    if (!Number.isFinite(slope) || Math.abs(slope) > 0.073) {
+        return {action: "reset", reason: "检测到异常时间跳变，重建基线"};
+    }
+    const newPeriod = Math.round(currentPeriod * (1 + slope));
+    const inRange = Math.abs(newPeriod - RATE_NOMINAL) <= RATE_LIMIT;
+    const significant = Math.abs(slope) > uncertainty + 0.5 / currentPeriod && newPeriod !== currentPeriod;
+    if (significant) {
+        if (!inRange) return {action: "reset", dailyDrift, elapsedHours, reason: "计算出的补偿超出屏幕可调范围"};
+        return {action: "update", newPeriod, dailyDrift, elapsedHours, uncertainty};
+    }
+    const stable = elapsedHours >= stableHours && uncertainty * 86400 <= 0.6;
+    return {action: stable ? "stabilized" : "keep", dailyDrift, elapsedHours, uncertainty};
+}
+
+async function runAutoCalibrationRound() {
+    if (clockBusy || pending || uploading || bridgeBusy || !relayReady || bridgeRevision < 6 ||
+        !characteristic || !targets.size || targetState === "checking") return;
+    const control = characteristic;
+    const allIds = [...targets.keys()].sort((a, b) => a - b);
+    const activeIds = allIds.filter(id => calibrationVault.get(id)?.status !== "stabilized");
+    if (!activeIds.length) {
+        autoCal.enabled = false;
+        autoCal.nextRoundAt = 0;
+        saveAutoCal();
+        syncWakeLock();
+        const msg = `全部 ${allIds.length} 台屏幕均已连续验证稳定，无需继续轮询。`;
+        status("#auto-status", msg);
+        buttons();
+        return;
+    }
+    const remaining = new Set(activeIds);
+    const updated = [], kept = [], stabilized = [], failed = [];
+    let lastSuccess = 0, lastSample = null, lastConfig = null;
+    batchStates.clear();
+    for (const id of allIds) {
+        if (!remaining.has(id)) batchStates.set(id, "已稳定归档");
+        else batchStates.set(id, bridgePreemptsDiscover && activeIds.length > 1 ? "并发守候中" : "等待校准");
+    }
+    clockBusy = true;
+    batchSyncing = true;
+    batchDone = 0;
+    batchTotal = activeIds.length;
+    batchStepLabel = "";
+    queuedPage = undefined;
+    renderTargets();
+    buttons();
+    status("#auto-status", `正在执行第 ${autoCal.roundCount + 1} 轮自动校准（待核验 ${activeIds.length}/${allIds.length} 台）…`);
+    try {
+        while (remaining.size) {
+            if (characteristic !== control || !relayReady) break;
+            let id = 0;
+            let wokenByDiscover = false;
+            if (bridgePreemptsDiscover && remaining.size > 1) {
+                batchStepLabel = `自动校准第 ${autoCal.roundCount + 1} 轮 · 并发守候剩余 ${remaining.size} 台`;
+                for (const rid of remaining) batchStates.set(rid, "并发守候中");
+                renderTargets();
+                buttons();
+                status("#message", `自动校准第 ${autoCal.roundCount + 1} 轮：并发守候剩余 ${remaining.size} 台屏幕唤醒…`);
+                showClockProgress(`并发守候未稳定屏幕应答（剩余 ${remaining.size} 台）…`, batchDone, activeIds.length);
+                id = await waitForAnyRemaining(remaining);
+                if (characteristic !== control || !relayReady) break;
+                if (!id) {
+                    for (const rid of remaining) {
+                        foundTargets.delete(rid);
+                        batchDone++;
+                        batchStates.set(rid, "本轮未应答");
+                        failed.push(`${screenName(rid)}：未应答`);
+                        show(`自动校准：${screenName(rid)} 本轮未应答，下轮继续。`, true);
+                    }
+                    remaining.clear();
+                    renderTargets();
+                    break;
+                }
+                remaining.delete(id);
+                wokenByDiscover = true;
+            } else {
+                id = remaining.values().next().value;
+                remaining.delete(id);
+            }
+            if (!targets.has(id)) continue;
+            const stepNum = batchDone + 1;
+            clearTarget();
+            activeTarget = id;
+            targetState = "checking";
+            batchStepLabel = `自动校准 (${stepNum}/${activeIds.length}) · ${screenName(id)}`;
+            batchStates.set(id, wokenByDiscover ? "已唤醒 · 检测中" : "正在唤醒");
+            $("#target-label").textContent = `正在校准 ${screenName(id)} (${stepNum}/${activeIds.length})`;
+            renderTargets();
+            buttons();
+            showClockProgress(wokenByDiscover ? "已唤醒，正在读取走时与参数…" : "正在唤醒目标屏…", batchDone, activeIds.length);
+            try {
+                await clockStatus();
+                if (characteristic !== control || activeTarget !== id) break;
+                targetState = "selected";
+                batchStates.set(id, "检测漂移中");
+                renderTargets();
+                buttons();
+                let config = null;
+                if (bridgeRevision >= 5) {
+                    try { config = await clockConfig(); }
+                    catch (error) {
+                        if (characteristic !== control || !relayReady) throw error;
+                        clockInfo = undefined;
+                    }
+                }
+                if (characteristic !== control || activeTarget !== id) break;
+                if (!config?.supportsStorage) {
+                    const sample = await syncAndReadBack();
+                    foundTargets.add(id);
+                    lastSuccess = id;
+                    lastSample = sample;
+                    lastConfig = config;
+                    kept.push(screenName(id));
+                    batchDone++;
+                    batchStates.set(id, "已校时（旧版不支持补偿）");
+                    renderTargets();
+                    show(`自动校准：${screenName(id)} 不支持屏内走时补偿，已同步时间。`);
+                    continue;
+                }
+                const health = await readScreenHealth();
+                const preSample = await measureClock("正在测量累计走时漂移");
+                if (characteristic !== control || activeTarget !== id) break;
+                const prevEntry = calibrationVault.get(id);
+                const decision = evaluateAutoDrift({
+                    baseline: prevEntry?.baseline || null,
+                    sample: preSample,
+                    config,
+                    health,
+                    stableHours: autoCal.stableHours,
+                });
+                const healthKey = clockHealthKey(health);
+                const nextRounds = (prevEntry?.rounds || 0) + 1;
+                let finalSample = preSample;
+                let finalPeriod = config.period;
+
+                if (decision.action === "update") {
+                    batchStates.set(id, `更新补偿 ${decision.newPeriod}`);
+                    renderTargets();
+                    showClockProgress(`写入新补偿 ${decision.newPeriod} 并重新校时…`, batchDone, activeIds.length);
+                    await clockConfig(RATE_FLAG + decision.newPeriod);
+                    const checked = await clockConfig();
+                    if (checked.period !== decision.newPeriod || !checked.stored)
+                        throw new Error("屏幕未确认保存新走时补偿");
+                    finalPeriod = checked.period;
+                    finalSample = await syncAndReadBack();
+                    upsertVaultEntry(id, {
+                        period: finalPeriod,
+                        residualDrift: decision.dailyDrift,
+                        verifiedHours: 0,
+                        status: "tuning",
+                        rounds: nextRounds,
+                        baseline: {
+                            at: finalSample.at,
+                            offset: finalSample.offset,
+                            error: finalSample.error,
+                            period: finalPeriod,
+                            healthKey,
+                            zone: finalSample.zone,
+                            shiftSeconds: 0,
+                        },
+                    });
+                    updated.push(`${screenName(id)} (${finalPeriod})`);
+                    batchStates.set(id, `已调校 · ${finalPeriod}`);
+                    show(`自动校准：${screenName(id)} 实测漂移 ${decision.dailyDrift > 0 ? "+" : ""}${decision.dailyDrift.toFixed(1)} 秒/天，已更新补偿至 ${finalPeriod} 并重置验证基线。`);
+                } else if (decision.action === "stabilized") {
+                    finalSample = await syncAndReadBack();
+                    upsertVaultEntry(id, {
+                        period: finalPeriod,
+                        residualDrift: decision.dailyDrift,
+                        verifiedHours: Math.round(decision.elapsedHours * 10) / 10,
+                        status: "stabilized",
+                        rounds: nextRounds,
+                        baseline: prevEntry?.baseline ? {
+                            ...prevEntry.baseline,
+                            shiftSeconds: finalSample.shiftSeconds === null
+                                ? 0 : (prevEntry.baseline.shiftSeconds || 0) + finalSample.shiftSeconds,
+                        } : null,
+                    });
+                    stabilized.push(`${screenName(id)} (${finalPeriod})`);
+                    batchStates.set(id, `已稳定 · ${decision.elapsedHours.toFixed(1)}h`);
+                    show(`自动校准：${screenName(id)} 已连续验证 ${decision.elapsedHours.toFixed(1)} 小时，残余漂移 ${decision.dailyDrift > 0 ? "+" : ""}${decision.dailyDrift.toFixed(1)} 秒/天，补偿 ${finalPeriod} 已稳定归档。`);
+                } else if (decision.action === "keep" || decision.action === "wait") {
+                    finalSample = await syncAndReadBack();
+                    const keepBaseline = finalSample.shiftSeconds !== null && prevEntry?.baseline;
+                    upsertVaultEntry(id, {
+                        period: finalPeriod,
+                        residualDrift: Number.isFinite(decision.dailyDrift) ? decision.dailyDrift : prevEntry?.residualDrift ?? null,
+                        verifiedHours: keepBaseline ? Math.round(decision.elapsedHours * 10) / 10 : 0,
+                        status: prevEntry?.status === "tuning" ? "tuning" : "observing",
+                        rounds: nextRounds,
+                        baseline: keepBaseline ? {
+                            ...prevEntry.baseline,
+                            shiftSeconds: (prevEntry.baseline.shiftSeconds || 0) + finalSample.shiftSeconds,
+                        } : {
+                            at: finalSample.at,
+                            offset: finalSample.offset,
+                            error: finalSample.error,
+                            period: finalPeriod,
+                            healthKey,
+                            zone: finalSample.zone,
+                            shiftSeconds: 0,
+                        },
+                    });
+                    kept.push(`${screenName(id)} (${decision.elapsedHours.toFixed(1)}h)`);
+                    batchStates.set(id, `验证中 · ${decision.elapsedHours.toFixed(1)}/${autoCal.stableHours}h`);
+                    show(`自动校准：${screenName(id)} 保持补偿 ${finalPeriod}（已累计 ${decision.elapsedHours.toFixed(1)}/${autoCal.stableHours} 小时）。`);
+                } else {
+                    finalSample = await syncAndReadBack();
+                    const freshBaseline = healthKey && health.supplyMv >= 2600 && health.rxMv >= 2600 ? {
+                        at: finalSample.at,
+                        offset: finalSample.offset,
+                        error: finalSample.error,
+                        period: finalPeriod,
+                        healthKey,
+                        zone: finalSample.zone,
+                        shiftSeconds: 0,
+                    } : null;
+                    upsertVaultEntry(id, {
+                        period: finalPeriod,
+                        residualDrift: prevEntry?.residualDrift ?? null,
+                        verifiedHours: 0,
+                        status: "observing",
+                        rounds: nextRounds,
+                        baseline: freshBaseline,
+                    });
+                    kept.push(screenName(id));
+                    batchStates.set(id, freshBaseline ? "已建基线" : "已校时 · 电压/复位待确认");
+                    show(`自动校准：${screenName(id)} ${decision.reason}，当前补偿 ${finalPeriod}。`);
+                }
+                foundTargets.add(id);
+                lastSuccess = id;
+                lastSample = finalSample;
+                lastConfig = clockInfo;
+                batchDone++;
+                renderTargets();
+            } catch (error) {
+                if (characteristic !== control) break;
+                if (targetState === "checking") foundTargets.delete(id);
+                const reason = error?.message || "未收到应答";
+                batchDone++;
+                batchStates.set(id, "本轮失败");
+                failed.push(`${screenName(id)}：${reason}`);
+                renderTargets();
+                show(`自动校准：${screenName(id)} 失败（${reason}）。`, true);
+            }
+        }
+        if (characteristic !== control) return;
+        autoCal.roundCount++;
+        autoCal.lastRunAt = Date.now();
+        if (lastSuccess) {
+            activeTarget = lastSuccess;
+            targetState = "selected";
+            $("#target-label").textContent = `正在控制 ${screenName(lastSuccess)}`;
+            const record = targets.get(lastSuccess);
+            if (record && lastSample) showTargetStatus(record.page, lastSample.seconds);
+            if (lastSample) displayOffset(lastSample);
+            if (lastConfig) applyClockConfigDisplay(lastConfig);
+        } else {
+            clearTarget();
+        }
+        const stillPending = allIds.filter(id => calibrationVault.get(id)?.status !== "stabilized");
+        if (!stillPending.length) {
+            autoCal.enabled = false;
+            autoCal.nextRoundAt = 0;
+            syncWakeLock();
+            const doneMsg = `自动校准已完成：全部 ${allIds.length} 台屏幕已连续稳定满 ${autoCal.stableHours} 小时，参数已归档到本机缓存。`;
+            status("#auto-status", doneMsg);
+            status("#message", doneMsg);
+        } else {
+            if (autoCal.enabled) {
+                autoCal.nextRoundAt = Date.now() + autoCal.intervalMinutes * MINUTE_MS;
+            }
+            const parts = [];
+            if (stabilized.length) parts.push(`新稳定 ${stabilized.length} 台`);
+            if (updated.length) parts.push(`更新补偿 ${updated.length} 台`);
+            if (kept.length) parts.push(`继续观测 ${kept.length} 台`);
+            if (failed.length) parts.push(`本轮未完成 ${failed.length} 台`);
+            const summary = `第 ${autoCal.roundCount} 轮检测结束（${parts.join("，") || "无变化"}），剩余 ${stillPending.length}/${allIds.length} 台待稳定。`;
+            status("#auto-status", summary, failed.length > 0 && !stabilized.length && !updated.length && !kept.length);
+            status("#message", summary);
+        }
+        saveAutoCal();
+        renderTargets();
+        renderVault();
+    } finally {
+        batchSyncing = false;
+        batchStepLabel = "";
+        batchDone = 0;
+        batchTotal = 0;
+        clockBusy = false;
+        showClockProgress("");
+        buttons();
+    }
+}
+
+async function restoreVaultTargets(ids) {
+    if (clockBusy || pending || uploading || bridgeBusy || !relayReady || bridgeRevision < 6 ||
+        !characteristic || !ids.length || targetState === "checking") return;
+    const control = characteristic;
+    const queue = ids.filter(id => {
+        const entry = calibrationVault.get(id);
+        return entry && Number.isInteger(entry.period) && Math.abs(entry.period - RATE_NOMINAL) <= RATE_LIMIT;
+    });
+    if (!queue.length) return;
+    const remaining = new Set(queue);
+    const done = [], failed = [];
+    let lastSuccess = 0, lastSample = null, lastConfig = null;
+    batchStates.clear();
+    for (const id of queue) batchStates.set(id, bridgePreemptsDiscover && queue.length > 1 ? "并发守候中" : "等待恢复参数");
+    clockBusy = true;
+    batchSyncing = true;
+    batchDone = 0;
+    batchTotal = queue.length;
+    batchStepLabel = "";
+    queuedPage = undefined;
+    renderTargets();
+    buttons();
+    status("#auto-status", `正在向 ${queue.length} 台屏幕写回本地缓存的校时参数…`);
+    try {
+        while (remaining.size) {
+            if (characteristic !== control || !relayReady) break;
+            let id = 0;
+            let wokenByDiscover = false;
+            if (bridgePreemptsDiscover && remaining.size > 1) {
+                batchStepLabel = `恢复参数 · 并发守候剩余 ${remaining.size}/${queue.length} 台`;
+                for (const rid of remaining) batchStates.set(rid, "并发守候中");
+                renderTargets();
+                buttons();
+                status("#message", `参数恢复中：并发守候剩余 ${remaining.size} 台屏幕唤醒…`);
+                showClockProgress(`等待任意一台待恢复屏幕应答（剩余 ${remaining.size} 台）…`, batchDone, queue.length);
+                id = await waitForAnyRemaining(remaining);
+                if (characteristic !== control || !relayReady) break;
+                if (!id) {
+                    for (const rid of remaining) {
+                        batchDone++;
+                        batchStates.set(rid, "未应答");
+                        failed.push(`${screenName(rid)}：未收到应答`);
+                    }
+                    remaining.clear();
+                    renderTargets();
+                    break;
+                }
+                remaining.delete(id);
+                wokenByDiscover = true;
+            } else {
+                id = remaining.values().next().value;
+                remaining.delete(id);
+            }
+            const entry = calibrationVault.get(id);
+            const stepNum = batchDone + 1;
+            clearTarget();
+            activeTarget = id;
+            targetState = "checking";
+            batchStepLabel = `恢复参数 (${stepNum}/${queue.length}) · ${screenName(id)}`;
+            batchStates.set(id, wokenByDiscover ? "已唤醒 · 写入参数" : "正在唤醒");
+            $("#target-label").textContent = `正在恢复 ${screenName(id)} (${stepNum}/${queue.length})`;
+            renderTargets();
+            buttons();
+            showClockProgress(wokenByDiscover ? `正在写入补偿 ${entry.period}…` : "正在唤醒目标屏…", batchDone, queue.length);
+            try {
+                await clockStatus();
+                if (characteristic !== control || activeTarget !== id) break;
+                targetState = "selected";
+                batchStates.set(id, `写入 ${entry.period}`);
+                renderTargets();
+                buttons();
+                await clockConfig(RATE_FLAG + entry.period);
+                const checked = await clockConfig();
+                if (checked.period !== entry.period || !checked.stored)
+                    throw new Error("屏幕未确认保存走时补偿");
+                const sample = await syncAndReadBack();
+                if (characteristic !== control || activeTarget !== id) break;
+                const health = await readScreenHealth();
+                const healthKey = clockHealthKey(health);
+                upsertVaultEntry(id, {
+                    period: checked.period,
+                    baseline: healthKey && health.supplyMv >= 2600 && health.rxMv >= 2600 ? {
+                        at: sample.at,
+                        offset: sample.offset,
+                        error: sample.error,
+                        period: checked.period,
+                        healthKey,
+                        zone: sample.zone,
+                        shiftSeconds: 0,
+                    } : null,
+                });
+                foundTargets.add(id);
+                lastSuccess = id;
+                lastSample = sample;
+                lastConfig = checked;
+                batchDone++;
+                done.push(`${screenName(id)} (${checked.period})`);
+                batchStates.set(id, `已恢复 · ${checked.period}`);
+                renderTargets();
+                show(`参数恢复 (${stepNum}/${queue.length})：${screenName(id)} 已写回补偿 ${checked.period} 并完成校时。`);
+            } catch (error) {
+                if (characteristic !== control) break;
+                const reason = error?.message || "未收到应答";
+                batchDone++;
+                batchStates.set(id, "恢复失败");
+                failed.push(`${screenName(id)}：${reason}`);
+                renderTargets();
+                show(`参数恢复 (${stepNum}/${queue.length})：${screenName(id)} 失败（${reason}）。`, true);
+            }
+        }
+        if (characteristic !== control) return;
+        if (lastSuccess) {
+            activeTarget = lastSuccess;
+            targetState = "selected";
+            $("#target-label").textContent = `正在控制 ${screenName(lastSuccess)}`;
+            const record = targets.get(lastSuccess);
+            if (record && lastSample) showTargetStatus(record.page, lastSample.seconds);
+            if (lastSample) displayOffset(lastSample);
+            if (lastConfig) applyClockConfigDisplay(lastConfig);
+        } else {
+            clearTarget();
+        }
+        renderTargets();
+        const summary = failed.length
+            ? `参数恢复结束：${done.length}/${queue.length} 台成功，${failed.length} 台未完成（${failed.join("；")}）。`
+            : `参数恢复完成：全部 ${done.length}/${queue.length} 台屏幕已写回缓存补偿并校时。`;
+        status("#auto-status", summary, failed.length > 0 && done.length === 0);
+        status("#message", summary, failed.length > 0 && done.length === 0);
+    } finally {
+        batchSyncing = false;
+        batchStepLabel = "";
+        batchDone = 0;
+        batchTotal = 0;
+        clockBusy = false;
+        showClockProgress("");
+        buttons();
+    }
+}
+
+$("#auto-interval")?.addEventListener("change", () => {
+    const val = Number($("#auto-interval").value);
+    if (!AUTO_INTERVAL_OPTIONS.includes(val)) return;
+    autoCal.intervalMinutes = val;
+    if (autoCal.enabled && !batchSyncing) {
+        autoCal.nextRoundAt = Date.now() + val * MINUTE_MS;
+    }
+    saveAutoCal();
+    updateAutoCountdown();
+});
+
+$("#auto-stable-hours")?.addEventListener("change", () => {
+    const val = Number($("#auto-stable-hours").value);
+    if (!AUTO_STABLE_OPTIONS.includes(val)) return;
+    autoCal.stableHours = val;
+    saveAutoCal();
+    updateAutoCountdown();
+});
+
+$("#auto-toggle")?.addEventListener("click", () => {
+    if (autoCal.enabled) {
+        autoCal.enabled = false;
+        autoCal.nextRoundAt = 0;
+        saveAutoCal();
+        syncWakeLock();
+        status("#auto-status", "已停止多屏自动轮询校准。已缓存的校时参数仍保留在本机。");
+        buttons();
+        return;
+    }
+    autoCal.enabled = true;
+    autoCal.nextRoundAt = Date.now();
+    saveAutoCal();
+    syncWakeLock();
+    buttons();
+    return runAutoCalibrationRound();
+});
+
+$("#auto-run-now")?.addEventListener("click", () => runAutoCalibrationRound());
+
+$("#vault-restore-all")?.addEventListener("click", () => restoreVaultTargets(restorableVaultIds()));
+
+$("#vault-body")?.addEventListener("click", event => {
+    const button = event.target.closest("button");
+    if (!button || button.disabled) return;
+    if (button.dataset.vaultApply) {
+        return restoreVaultTargets([Number(button.dataset.vaultApply)]);
+    }
+    if (button.dataset.vaultDelete) {
+        const id = Number(button.dataset.vaultDelete);
+        const label = screenName(id);
+        calibrationVault.delete(id);
+        saveVault();
+        renderVault();
+        renderTargets();
+        buttons();
+        status("#auto-status", `已从本机档案移除 ${label}。`);
+    }
+});
+
+$("#vault-body")?.addEventListener("change", event => {
+    const input = event.target.closest("[data-vault-alias]");
+    if (!input) return;
+    const id = Number(input.dataset.vaultAlias);
+    const entry = calibrationVault.get(id);
+    if (!entry) return;
+    entry.alias = input.value.trim().slice(0, 24);
+    entry.updatedAt = Date.now();
+    saveVault();
+    renderTargets();
+});
+
+$("#vault-export")?.addEventListener("click", () => {
+    if (!calibrationVault.size) return;
+    const payload = {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        screens: [...calibrationVault.values()].map(({id, code, alias, period, ppm, secPerDay, residualDrift, verifiedHours, status, updatedAt}) =>
+            ({id, code, alias, period, ppm, secPerDay, residualDrift, verifiedHours, status, updatedAt})),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {type: "application/json"});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `stellar-calibration-vault-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    status("#auto-status", `已导出 ${payload.screens.length} 条屏幕校时参数档案。`);
+});
+
+$("#vault-import-btn")?.addEventListener("click", () => $("#vault-import")?.click());
+
+$("#vault-import")?.addEventListener("change", async () => {
+    const input = $("#vault-import");
+    const file = input?.files?.[0];
+    if (!file) return;
+    try {
+        const parsed = JSON.parse(await file.text());
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.screens) ? parsed.screens : null;
+        if (!list) throw new Error("文件格式无效");
+        let imported = 0;
+        for (const item of list) {
+            if (!item || !Number.isInteger(item.id) || item.id <= 0 || item.id > 0xffffffff) continue;
+            const period = Number.isInteger(item.period) && Math.abs(item.period - RATE_NOMINAL) <= RATE_LIMIT
+                ? item.period : null;
+            upsertVaultEntry(item.id, {
+                code: typeof item.code === "string" && item.code ? item.code : "L" + identityHex(item.id).slice(-4).toUpperCase(),
+                alias: typeof item.alias === "string" ? item.alias.slice(0, 24) : "",
+                period,
+                residualDrift: Number.isFinite(item.residualDrift) ? item.residualDrift : null,
+                verifiedHours: Number.isFinite(item.verifiedHours) ? Math.max(0, item.verifiedHours) : 0,
+                status: ["stabilized", "tuning", "observing", "saved"].includes(item.status) ? item.status : "saved",
+                baseline: null,
+            });
+            imported++;
+        }
+        buttons();
+        status("#auto-status", imported ? `已导入 ${imported} 条屏幕校时参数档案。` : "文件中未找到有效的屏幕参数。", !imported);
+    } catch {
+        status("#auto-status", "无法解析导入文件，请选择之前导出的 JSON 档案。", true);
+    } finally {
+        input.value = "";
+    }
+});
+
 $("#sync-clock").addEventListener("click", () => runClock("#sync-clock", async () => {
     await clockStatus();
     let config = null;
@@ -1505,12 +2400,32 @@ $("#apply-refresh").addEventListener("click", () => runClock("#apply-refresh", a
     status("#clock-status", config.scheduledRefresh ? `设备已采用「${REFRESH_SCHEDULES.get(minutes)}」。` : "已保存并读回全刷间隔。");
 }));
 
+function checkAutoCalibrationDue() {
+    if (autoCal.enabled) updateAutoCountdown();
+    if (!autoCal.enabled || clockBusy || pending || uploading || bridgeBusy || !relayReady ||
+        bridgeRevision < 6 || !characteristic || !targets.size || targetState === "checking") return;
+    if (autoCal.nextRoundAt && Date.now() >= autoCal.nextRoundAt) {
+        runAutoCalibrationRound();
+    }
+}
+
 setInterval(() => {
-    if (!observation) return;
-    buttons();
-    if (Date.now() >= Math.max(observation.nextAt, retryObservationAt))
-        runClock(null, finishObservation);
+    if (observation) {
+        buttons();
+        if (Date.now() >= Math.max(observation.nextAt, retryObservationAt))
+            runClock(null, finishObservation);
+    }
+    checkAutoCalibrationDue();
 }, 1000);
+
+if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+            syncWakeLock();
+            checkAutoCalibrationDue();
+        }
+    });
+}
 
 function galleryPath(artwork, layout) {
     return `gallery/${artwork.id}-${layout === 6 ? 192 : 296}x128.png`;
@@ -1779,6 +2694,9 @@ async function startLocalApi() {
 
 try { restoreTargets(localStorage.getItem(LAST_RELAY) || ""); }
 catch { storageUnavailable = true; }
+loadVault();
+loadAutoCal();
+renderVault();
 buttons();
 if (directoryBridge && isSecureContext && navigator.bluetooth?.getDevices) {
     const saved = directoryBridge.replace(/:fleet$/, "");
