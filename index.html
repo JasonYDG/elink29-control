@@ -6,12 +6,12 @@
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=31">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=38" defer></script>
+  <script src="app.js?v=39" defer></script>
 </head>
 <body>
   <main>
     <header class="masthead">
-      <h1>Stellar-L 无线控制台 <small class="web-version">v38</small></h1>
+      <h1>Stellar-L 无线控制台 <small class="web-version">v39</small></h1>
       <p class="route" aria-label="通信链路">
         网页 <span class="route-sep">BLE</span> OM6626 <span class="route-sep">2.4 GHz</span> Stellar-L
       </p>
@@ -117,7 +117,7 @@
             <input id="vault-import" type="file" accept="application/json" hidden>
           </div>
         </div>
-        <p class="clock-help">电压取自最近一次回读。任一电压低于 2.60 V 时继续观测和校时，暂停写入补偿。电压恢复后，自动校准会在下轮复测后重新计算。下次检测为预计开始时间，各屏按唤醒顺序检测。</p>
+        <p class="clock-help">刷新前或接收时电压低于 2.50 V，继续观测和校时，暂停写入补偿。电压恢复后，下轮自动复测并重新计算。旧固件可能要求刷新前电压达到 2.60 V。下次检测为预计开始时间，各屏按唤醒顺序检测。</p>
         <div class="vault-wrap">
           <table id="vault-table" class="vault-table" hidden>
             <thead>

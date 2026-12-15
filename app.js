@@ -70,7 +70,7 @@ const targets = new Map();
 const foundTargets = new Set();
 const LAST_RELAY = "stellar-last-relay";
 const VAULT_KEY = "stellar-calibration-vault:v1";
-const MIN_RATE_MV = 2600;
+const MIN_RATE_MV = 2500;
 let autoRoundRunning = false;
 class RateDeferred extends ClockPrecisionWarning {}
 const AUTO_CAL_KEY = "stellar-auto-cal:v1";
@@ -522,6 +522,13 @@ function notified(event) {
             complete();
             return;
         }
+        // A confirmed storage rejection leaves the previous period in use.
+        // Older screens can still enforce their own voltage limit.
+        if (pending.argument >= RATE_FLAG && bytes[11] === 2) {
+            pending.onReply?.({storageRejected: true});
+            complete("", true);
+            return;
+        }
         if (bytes[11] === 1) pending.onReply?.({
             period: seconds >>> 16 & 0x7fff, minutes: seconds & 0x7fff,
             supportsStorage: !!(seconds & 0x80000000), stored: !!(seconds & 0x8000),
@@ -954,7 +961,7 @@ function lowVoltage(health) {
 }
 
 function writeBlockReason(health, automatic = true) {
-    if (lowVoltage(health)) return "电压低于 2.60 V";
+    if (lowVoltage(health)) return "电压低于 " + voltage(MIN_RATE_MV);
     if (!clockHealthKey(health)) return "电压未确认";
     if (automatic && health.resumed && !health.boot) return "复位状态未确认";
     return "";
@@ -973,8 +980,11 @@ async function clockConfig(argument = 0, expectedKey = "") {
             throw new Error("复位状态已改变，未写入补偿。");
     }
     let response;
-    if (!await send(CLOCK_CONFIG, argument, "", {onReply: value => { response = value; }}))
+    if (!await send(CLOCK_CONFIG, argument, "", {onReply: value => { response = value; }})) {
+        if (response?.storageRejected)
+            throw new RateDeferred("屏幕拒绝保存补偿，请检查旧固件的电压限制或补偿记录空间");
         throw new Error("无法读取或应用设置。请确认两块屏都已更新。");
+    }
     if (!applyClockConfigDisplay(response))
         throw new Error("屏幕返回的时钟设置无效。");
     return response;
