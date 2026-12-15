@@ -33,7 +33,7 @@ body {
 }
 
 main {
-  max-width: 840px;
+  max-width: 1080px;
   margin: 0 auto;
   padding: 28px 18px 56px;
 }
@@ -478,6 +478,26 @@ dd {
   padding: 3px 7px;
   font-size: 12.5px;
 }
+
+.web-version {
+  font-size: 13px;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+.screen-card .card-voltage { grid-column: 1 / -1; }
+.screen-voltage, .vault-voltage, .vault-next, .vault-tag + .vault-sub {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.screen-card .cal-warning, .vault-table .cal-warning {
+  color: #9d3b16;
+  font-weight: 600;
+}
+.vault-tag.cal-warning {
+  background: #fff2df;
+  border-color: #e7c3a2;
+}
+.screen-card .stable { color: #365c29; }
 
 .vault-param {
   white-space: nowrap;

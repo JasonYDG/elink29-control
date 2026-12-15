@@ -70,6 +70,9 @@ const targets = new Map();
 const foundTargets = new Set();
 const LAST_RELAY = "stellar-last-relay";
 const VAULT_KEY = "stellar-calibration-vault:v1";
+const MIN_RATE_MV = 2600;
+let autoRoundRunning = false;
+class RateDeferred extends ClockPrecisionWarning {}
 const AUTO_CAL_KEY = "stellar-auto-cal:v1";
 const AUTO_INTERVAL_OPTIONS = [60, 180, 360];
 const AUTO_STABLE_OPTIONS = [12, 24, 48];
@@ -150,7 +153,8 @@ function showObservationProgress(now) {
     const remaining = Math.max(0, Math.ceil((due - now) / 1000));
     const total = Math.max(1, due - observation.at + (4 - observation.points.length) * observation.step);
     const countdown = `${Math.floor(remaining / 60)} 分 ${String(remaining % 60).padStart(2, "0")} 秒`;
-    const label = (observation.review ? "只读复核" : "走时校准") + " · " + observation.points.length + "/5 · " + (remaining ?
+    const label = (observation.waiting ? "等待写入 · 继续采样" :
+        (observation.review ? "只读复核" : "走时校准") + " · " + observation.points.length + "/5") + " · " + (remaining ?
         (retryObservationAt > observation.nextAt ? `自动复测将在 ${countdown} 后重试` : `观测中 · ${countdown} 后复测`) :
         "可以继续采样。");
     showClockProgress(label, Math.min(total, Math.max(0, now - observation.at)), total);
@@ -278,7 +282,7 @@ function restoreTargets(bridge) {
             for (const entry of Array.isArray(records) ? records : []) {
                 if (entry && validTarget(entry.id) &&
                     Number.isInteger(entry.page) && entry.page >= 0 && entry.page <= 15 && Number.isFinite(entry.seenAt)) {
-                    targets.set(entry.id, {page: entry.page, seenAt: entry.seenAt});
+                    targets.set(entry.id, {page: entry.page, seenAt: entry.seenAt, health: entry.health || null});
                 }
             }
         } catch { /* The next search can rebuild the list. */ }
@@ -316,6 +320,9 @@ function renderTargets() {
             batchNote ? batchNote :
             selected ? targetState === "checking" ? "正在核对" : "正在控制" :
             foundTargets.has(id) ? "已应答" : scanFinished ? "本次未发现" : "已保存";
+        bindScreenDetail(card.querySelector(".screen-voltage"), id, "voltage");
+        bindScreenDetail(card.querySelector(".screen-state"), id, "state");
+        bindScreenDetail(card.querySelector(".screen-next"), id, "next");
         card.querySelector(".screen-page").textContent = PAGES[record.page] || "其它页面";
         card.querySelector(".screen-seen").textContent = new Date(record.seenAt).toLocaleString();
         const use = card.querySelector("[data-screen-use]");
@@ -343,7 +350,7 @@ function rememberTarget(id, page) {
     const record = targets.get(id);
     const now = Date.now();
     if (record?.page === page && now - record.seenAt < 1000) return;
-    targets.set(id, {page, seenAt: now});
+    targets.set(id, {...record, page, seenAt: now});
     saveTargets();
     renderTargets();
 }
@@ -938,7 +945,33 @@ function applyClockConfigDisplay(response) {
     return true;
 }
 
-async function clockConfig(argument = 0) {
+function voltage(mv) {
+    return Number.isFinite(mv) && mv > 0 ? (Math.floor(mv / 10) / 100).toFixed(2) + " V" : "—";
+}
+
+function lowVoltage(health) {
+    return [health?.supplyMv, health?.rxMv].some(mv => mv > 0 && mv < MIN_RATE_MV);
+}
+
+function writeBlockReason(health, automatic = true) {
+    if (lowVoltage(health)) return "电压低于 2.60 V";
+    if (!clockHealthKey(health)) return "电压未确认";
+    if (automatic && health.resumed && !health.boot) return "复位状态未确认";
+    return "";
+}
+
+async function clockConfig(argument = 0, expectedKey = "") {
+    // One gate for every persistent period write, including manual and vault restore.
+    // Time corrections and refresh settings are independent of this gate.
+    if (argument >= RATE_FLAG) {
+        const target = activeTarget, control = characteristic;
+        const health = await readScreenHealth();
+        if (control !== characteristic || target !== activeTarget) throw new Error("连接已变化，已取消写入。");
+        const reason = writeBlockReason(health, !!expectedKey);
+        if (reason) throw new RateDeferred(reason + "，未写入补偿。");
+        if (expectedKey && clockHealthKey(health) !== expectedKey)
+            throw new Error("复位状态已改变，未写入补偿。");
+    }
     let response;
     if (!await send(CLOCK_CONFIG, argument, "", {onReply: value => { response = value; }}))
         throw new Error("无法读取或应用设置。请确认两块屏都已更新。");
@@ -950,9 +983,24 @@ async function clockConfig(argument = 0) {
 async function readScreenHealth() {
     if (bridgeRevision !== 7 || !clockInfo?.supportsStorage) return;
     let reading;
-    if (!await send(CLOCK_CONFIG, SCREEN_HEALTH, "", {statusOnly: true, onReply: value => { reading = value; }}))
+    const id = activeTarget, control = characteristic;
+    const ok = await send(CLOCK_CONFIG, SCREEN_HEALTH, "", {statusOnly: true, onReply: value => { reading = value; }});
+    if (id !== activeTarget || control !== characteristic) return;
+    const record = targets.get(id);
+    if (!ok || !reading) {
+        if (record) {
+            record.health = null;
+            saveTargets();
+            updateScreenDetails();
+        }
+        $("#screen-health").textContent = "未读到电压";
         return;
-    const voltage = mv => mv ? `${(Math.floor(mv / 10) / 100).toFixed(2)} V` : "—";
+    }
+    if (record) {
+        record.health = {...reading, at: Date.now()};
+        saveTargets();
+        updateScreenDetails();
+    }
     $("#screen-health").textContent = `刷新前 ${voltage(reading.supplyMv)} · 接收时 ${voltage(reading.rxMv)}` +
         (reading.resumed ? " · 曾从复位恢复" : "");
     return reading;
@@ -1014,23 +1062,24 @@ async function runClock(button, work) {
 }
 
 function clockHealthKey(health) {
-    if (!health || !health.supplyMv || !health.rxMv) return "";
-    // A legacy screen only exposes a sticky reset flag. A second reset cannot be distinguished.
-    if (!health.boot && health.resumed) return "";
+    if (!(health?.supplyMv > 0 && health.rxMv > 0)) return "";
+    // A legacy sticky reset flag permits read-only estimates, never automatic writes.
     return String(health.boot || 0) + "/" + Number(health.resumed);
 }
 
 function newObservation(sample, health, review = false) {
     const step = (review ? DAY_MS : observationMinutes * MINUTE_MS) / 4;
     const healthKey = clockHealthKey(health);
-    if (!healthKey || health.supplyMv < 2600 || health.rxMv < 2600) {
+    if (!healthKey) {
         saveObservation(null);
-        status("#clock-status", "复位状态未确认或电压偏低，仅保留校时。已停用本轮自动写入。", "warning");
+        status("#clock-status", "缺少运行状态，无法建立观测基线。已保留同步时间。", "warning");
         return;
     }
     saveObservation({version: 2, at: sample.at, period: clockInfo.period, stored: clockInfo.stored,
         points: [sample], healthKey, review, step, nextAt: sample.at + step});
-    status("#clock-status", review ? "已开始 24 小时只读复核。复核不会覆盖已保存的补偿。" :
+    const block = writeBlockReason(health);
+    status("#clock-status", block ? block + "，继续观测，暂不写入补偿。" :
+        review ? "已开始 24 小时只读复核。复核不会覆盖已保存的补偿。" :
         "已校时并记录第 1 个测量点。收集 5 个一致的测量点后才会保存补偿。");
 }
 
@@ -1059,7 +1108,7 @@ async function initializeClock(statusChecked = false) {
     await restoreRefresh(current, profile);
     if (prior?.version === 2 && prior.period === current.period && prior.stored === current.stored &&
         prior.healthKey && prior.healthKey === clockHealthKey(health) && prior.points?.length >= 1 &&
-        health.supplyMv >= 2600 && health.rxMv >= 2600 && prior.points[0].zone === sample.zone &&
+        prior.points[0].zone === sample.zone &&
         prior.points.length < 5 && prior.step >= 15 * MINUTE_MS &&
         Date.now() >= prior.at && Date.now() - prior.at <= 7 * DAY_MS) {
         if (sample.shiftSeconds === null) {
@@ -1146,6 +1195,19 @@ async function syncAndReadBack(prior = null) {
         );
         if (Math.abs(sample.offset) + sample.error <= bound && !needsRefine) {
             logClockReading(sample);
+            // Single-screen or batch time sync can occur between two automatic rounds.
+            const entry = calibrationVault.get(target);
+            if (!autoRoundRunning && entry?.baseline && writes) {
+                entry.baseline = shiftSeconds === null ? null :
+                    {...entry.baseline, shiftSeconds: (entry.baseline.shiftSeconds || 0) + shiftSeconds};
+                if (!entry.baseline && entry.status !== "stabilized") {
+                    entry.status = "observing";
+                    entry.verifiedHours = 0;
+                    entry.residualDrift = null;
+                }
+                saveVault();
+                renderVault();
+            }
             return {...sample, shiftSeconds, writes};
         }
         displayOffset(sample);
@@ -1241,8 +1303,8 @@ async function finishObservation(sample, health) {
         logClockReading(sample);
     }
     if (sample.at < base.nextAt) return;
-    if (!health || clockHealthKey(health) !== base.healthKey || health.supplyMv < 2600 || health.rxMv < 2600)
-        return stop("检测到复位、电压偏低或状态不明，观测已停止。");
+    if (!health || clockHealthKey(health) !== base.healthKey)
+        return stop("检测到复位或状态不明，观测已停止。");
     const info = await clockConfig();
     if (!info.supportsStorage || info.period !== base.period || info.stored !== base.stored)
         return stop("观测期间屏内补偿已改变。");
@@ -1266,16 +1328,25 @@ async function finishObservation(sample, health) {
         return stop("偏差在测量误差或定时器分辨率内，无需写入。");
     const period = Math.round(info.period * (1 + fit.slope));
     if (Math.abs(period - RATE_NOMINAL) > RATE_LIMIT) return stop("超出屏幕的补偿范围。");
-    const finalHealth = await readScreenHealth();
-    if (!finalHealth || clockHealthKey(finalHealth) !== base.healthKey || finalHealth.supplyMv < 2600 || finalHealth.rxMv < 2600)
-        return stop("写入前复核设备状态失败。");
-    saveObservation(null);
-    await saveClockRate(period, days);
+    const defer = message => {
+        // Keep a rolling window. Refit with a fresh sample instead of replaying a queued write.
+        const recent = points.slice(-4);
+        saveObservation({...base, at: recent[0].at, points: recent, waiting: true, nextAt: sample.at + base.step});
+        status("#clock-status", message + " 继续观测，下次重新计算。", "warning");
+    };
+    const block = writeBlockReason(health);
+    if (block) return defer(block + "，未写入补偿。");
+    try {
+        await saveClockRate(period, days, base.healthKey);
+    } catch (error) {
+        if (error instanceof RateDeferred) return defer(error.message);
+        throw error;
+    }
 }
 
-async function saveClockRate(period, days) {
-    showClockProgress("正在写入走时补偿…");
-    await clockConfig(RATE_FLAG + period);
+async function saveClockRate(period, days, expectedKey = "") {
+    showClockProgress("正在复核电压并写入走时补偿…");
+    await clockConfig(RATE_FLAG + period, expectedKey);
     showClockProgress("正在读回并核对走时补偿…");
     const checked = await clockConfig();
     if (checked.period !== period || !checked.stored)
@@ -1285,7 +1356,8 @@ async function saveClockRate(period, days) {
     if (activeTarget) {
         upsertVaultEntry(activeTarget, {
             period,
-            residualDrift: days === null ? null : 0,
+            residualDrift: days,
+            verifiedHours: 0,
             status: days === null ? "saved" : "observing",
             baseline: null,
         });
@@ -1320,7 +1392,7 @@ $("#observe-minutes").addEventListener("change", () => {
     if (observation && !observation.review) {
         const step = minutes * MINUTE_MS / 4;
         const first = observation.points[0];
-        saveObservation({...observation, step, points: [first], nextAt: first.at + step});
+        saveObservation({...observation, step, waiting: false, points: [first], nextAt: first.at + step});
     }
     status("#clock-status", `已保存 ${minutes} 分钟观测时长。`);
     buttons();
@@ -1368,6 +1440,7 @@ $("#sync-only").addEventListener("click", () => runClock("#sync-only", async () 
             clockInfo = undefined;
         }
     }
+    if (clockInfo?.supportsStorage) await readScreenHealth();
     const sample = await syncAndReadBack();
     const tag = Number.isFinite(sample?.offset) ? formatResidual(sample.offset) : "";
     status("#clock-status", sample?.writes === 0 && tag
@@ -1473,6 +1546,7 @@ async function syncAllTargets() {
                     }
                 }
                 if (characteristic !== control || activeTarget !== id) break;
+                if (clockInfo?.supportsStorage) await readScreenHealth();
                 const prior = clockInfo?.supportsStorage ? loadProfile().observation : null;
                 // Reuse the exact single-screen flow: measure live RTT/offset after waking,
                 // arm with a fresh probe, sample Date.now() immediately before BLE dispatch, then verify.
@@ -1563,7 +1637,7 @@ function loadVault() {
                 secPerDay: metrics.secPerDay,
                 residualDrift: Number.isFinite(item.residualDrift) ? item.residualDrift : null,
                 verifiedHours: Number.isFinite(item.verifiedHours) ? Math.max(0, item.verifiedHours) : 0,
-                status: ["stabilized", "tuning", "observing", "saved"].includes(item.status) ? item.status : "saved",
+                status: ["stabilized", "tuning", "observing", "saved", "pending", "readonly", "unconfirmed"].includes(item.status) ? item.status : "saved",
                 updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : Date.now(),
                 baseline: item.baseline && typeof item.baseline === "object" ? item.baseline : null,
                 rounds: Number.isInteger(item.rounds) && item.rounds >= 0 ? item.rounds : 0,
@@ -1619,14 +1693,84 @@ function restorableVaultIds() {
         .sort((a, b) => a - b);
 }
 
-function vaultStatusLabel(entry) {
-    const hrs = entry.verifiedHours ? ` · ${entry.verifiedHours.toFixed(1)}h` : "";
-    switch (entry.status) {
-    case "stabilized": return {text: `已稳定${hrs}`, cls: "stable"};
-    case "tuning": return {text: `调校中${hrs}`, cls: "tuning"};
-    case "observing": return {text: `观测中${hrs}`, cls: ""};
-    default: return {text: "已缓存", cls: ""};
+function vaultStatusLabel(entry, id = entry?.id) {
+    const hours = entry?.verifiedHours ? ` · ${entry.verifiedHours.toFixed(1)}h` : "";
+    const note = batchStates.get(id);
+    const health = targets.get(id)?.health;
+    const single = !batchSyncing && id === activeTarget && observation;
+    if (note === "本轮失败" || note === "本轮未应答") return {text: note, cls: "warning"};
+    if (note === "已校时（旧版不支持补偿）" || note === "仅校时 · 设置未确认") return {text: "仅校时", cls: ""};
+    if (single?.waiting) return {text: "等待写入", cls: "warning"};
+    if (single) return {text: lowVoltage(health) ? "低压仅观测" :
+        single.review ? "只读复核" : `单屏观测 ${single.points.length}/5`, cls: lowVoltage(health) ? "warning" : ""};
+    if (!entry) return {text: "待检测", cls: ""};
+    if (entry.status === "stabilized") return {text: `已稳定${hours}`, cls: "stable"};
+    if (entry.status === "pending") return {text: !lowVoltage(health) && health?.resumed && !health.boot ?
+        "复位待确认" : "等待写入", cls: "warning"};
+    if (entry.status === "unconfirmed") return {text: "状态未确认", cls: "warning"};
+    if (entry.status === "saved") return {text: "已缓存", cls: ""};
+    if (!entry.baseline) return {text: "待建基线", cls: ""};
+    if (lowVoltage(health)) return {text: "低压仅观测", cls: "warning"};
+    if (entry.status === "readonly") return {text: health?.resumed && !health.boot ? "复位待确认" : "仅观测", cls: "warning"};
+    if (entry.status === "tuning") return {text: `调校中${hours}`, cls: "tuning"};
+    return {text: `正常观测${hours}`, cls: ""};
+}
+
+function displayStamp(at) {
+    const d = new Date(at);
+    const pad = n => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function nextCheckLabel(id, now = Date.now()) {
+    if (!targets.has(id)) return "未登记";
+    const singleDue = !batchSyncing && activeTarget === id && observation
+        ? Math.max(observation.nextAt, retryObservationAt) : 0;
+    const stable = calibrationVault.get(id)?.status === "stabilized";
+    if (stable && !singleDue) return "已归档";
+    if (autoRoundRunning && !stable) return activeTarget === id && clockBusy ? "本轮处理中" : "本轮结束后安排";
+    if (!autoCal.enabled && !singleDue) return "未开启";
+    if (!characteristic || !relayReady) return "等待连接";
+    const fleetDue = autoCal.enabled && !stable ? autoCal.nextRoundAt : 0;
+    const due = singleDue && fleetDue ? Math.min(singleDue, fleetDue) : singleDue || fleetDue;
+    if (!due || due <= now) return "等待检测";
+    return displayStamp(due);
+}
+
+function bindScreenDetail(node, id, field) {
+    node.dataset.calId = String(id);
+    node.dataset.calField = field;
+    paintScreenDetail(node);
+}
+
+function paintScreenDetail(node) {
+    const id = Number(node.dataset.calId);
+    const field = node.dataset.calField;
+    const health = targets.get(id)?.health;
+    let value, warning = false;
+    if (field === "voltage") {
+        value = health ? `${voltage(health.supplyMv)} / ${voltage(health.rxMv)}` : "尚未读取";
+        warning = lowVoltage(health);
+        if (node.dataset.readAt !== String(health?.at || 0)) {
+            node.dataset.readAt = String(health?.at || 0);
+            node.title = health ? `刷新前 / 接收时 · 上次读取 ${new Date(health.at).toLocaleString()}` : "首次成功读取后显示";
+        }
+    } else if (field === "state") {
+        const badge = vaultStatusLabel(calibrationVault.get(id), id);
+        value = badge.text;
+        warning = badge.cls === "warning";
+        node.classList.toggle("stable", badge.cls === "stable");
+        node.classList.toggle("tuning", badge.cls === "tuning");
+    } else {
+        value = nextCheckLabel(id);
     }
+    node.classList.toggle("cal-warning", warning);
+    if (node.textContent !== value) node.textContent = value;
+}
+
+function updateScreenDetails() {
+    // Patch text only. Preserve focus and any partially entered alias.
+    document.querySelectorAll("[data-cal-field]").forEach(paintScreenDetail);
 }
 
 function renderVault() {
@@ -1686,15 +1830,21 @@ function renderVault() {
             tdDrift.textContent = "—";
         }
 
+        const tdVoltage = document.createElement("td");
+        tdVoltage.className = "vault-voltage";
+        bindScreenDetail(tdVoltage, entry.id, "voltage");
         const tdStatus = document.createElement("td");
-        const badge = vaultStatusLabel(entry);
         const tag = document.createElement("span");
-        tag.className = "vault-tag" + (badge.cls ? " " + badge.cls : "");
-        tag.textContent = badge.text;
+        tag.className = "vault-tag";
+        bindScreenDetail(tag, entry.id, "state");
         const when = document.createElement("span");
         when.className = "vault-sub";
-        when.textContent = new Date(entry.updatedAt).toLocaleString();
+        when.textContent = displayStamp(entry.updatedAt);
+        when.title = "档案更新 " + new Date(entry.updatedAt).toLocaleString();
         tdStatus.append(tag, when);
+        const tdNext = document.createElement("td");
+        tdNext.className = "vault-next";
+        bindScreenDetail(tdNext, entry.id, "next");
 
         const tdActions = document.createElement("td");
         const wrap = document.createElement("div");
@@ -1710,7 +1860,7 @@ function renderVault() {
         wrap.append(applyBtn, delBtn);
         tdActions.append(wrap);
 
-        tr.append(tdName, tdParam, tdDrift, tdStatus, tdActions);
+        tr.append(tdName, tdVoltage, tdParam, tdDrift, tdStatus, tdNext, tdActions);
         frag.append(tr);
     }
     body.replaceChildren(frag);
@@ -1725,7 +1875,8 @@ function loadAutoCal() {
                 autoCal.intervalMinutes = Number(saved.intervalMinutes);
             if (AUTO_STABLE_OPTIONS.includes(Number(saved.stableHours)))
                 autoCal.stableHours = Number(saved.stableHours);
-            autoCal.nextRoundAt = Number.isFinite(saved.nextRoundAt) ? saved.nextRoundAt : 0;
+            autoCal.nextRoundAt = autoCal.enabled ?
+                (Number.isFinite(saved.nextRoundAt) && saved.nextRoundAt > 0 ? saved.nextRoundAt : Date.now()) : 0;
             autoCal.roundCount = Number.isInteger(saved.roundCount) && saved.roundCount >= 0 ? saved.roundCount : 0;
             autoCal.lastRunAt = Number.isFinite(saved.lastRunAt) ? saved.lastRunAt : 0;
         }
@@ -1767,6 +1918,7 @@ function formatDuration(ms) {
 }
 
 function updateAutoCountdown() {
+    if (!pending && !uploading) updateScreenDetails();
     const el = $("#auto-countdown");
     if (!el) return;
     if (!autoCal.enabled) {
@@ -1777,7 +1929,7 @@ function updateAutoCountdown() {
     const ids = [...targets.keys()];
     const stableCount = ids.filter(id => calibrationVault.get(id)?.status === "stabilized").length;
     el.hidden = false;
-    if (batchSyncing) {
+    if (autoRoundRunning) {
         el.textContent = `自动校准正在执行第 ${autoCal.roundCount + 1} 轮 · 已稳定 ${stableCount}/${ids.length} 台`;
         return;
     }
@@ -1794,10 +1946,8 @@ function updateAutoCountdown() {
 function evaluateAutoDrift({baseline, sample, config, health, stableHours = autoCal.stableHours}) {
     const currentPeriod = config.period;
     const healthKey = clockHealthKey(health);
-    const healthy = !!healthKey && health.supplyMv >= 2600 && health.rxMv >= 2600;
-    if (!healthy) {
-        return {action: "reset", reason: "电压偏低或复位状态未确认"};
-    }
+    if (!healthKey) return {action: "reset", reason: "未读到有效运行状态"};
+    const block = writeBlockReason(health);
     const canCompare = baseline && baseline.period === currentPeriod &&
         baseline.healthKey === healthKey && baseline.zone === sample.zone &&
         sample.at > baseline.at && sample.at - baseline.at <= 7 * DAY_MS &&
@@ -1822,9 +1972,9 @@ function evaluateAutoDrift({baseline, sample, config, health, stableHours = auto
     const significant = Math.abs(slope) > uncertainty + 0.5 / currentPeriod && newPeriod !== currentPeriod;
     if (significant) {
         if (!inRange) return {action: "reset", dailyDrift, elapsedHours, reason: "计算出的补偿超出屏幕可调范围"};
-        return {action: "update", newPeriod, dailyDrift, elapsedHours, uncertainty};
+        return {action: block ? "defer" : "update", reason: block, newPeriod, dailyDrift, elapsedHours, uncertainty};
     }
-    const stable = elapsedHours >= stableHours && uncertainty * 86400 <= 0.6;
+    const stable = !(health.resumed && !health.boot) && elapsedHours >= stableHours && uncertainty * 86400 <= 0.6;
     return {action: stable ? "stabilized" : "keep", dailyDrift, elapsedHours, uncertainty};
 }
 
@@ -1845,7 +1995,8 @@ async function runAutoCalibrationRound() {
         return;
     }
     const remaining = new Set(activeIds);
-    const updated = [], kept = [], stabilized = [], failed = [];
+    const updated = [], kept = [], stabilized = [], deferred = [], failed = [];
+    autoRoundRunning = true;
     let lastSuccess = 0, lastSample = null, lastConfig = null;
     batchStates.clear();
     for (const id of allIds) {
@@ -1911,13 +2062,11 @@ async function runAutoCalibrationRound() {
                 batchStates.set(id, "检测漂移中");
                 renderTargets();
                 buttons();
-                let config = null;
-                if (bridgeRevision >= 5) {
-                    try { config = await clockConfig(); }
-                    catch (error) {
-                        if (characteristic !== control || !relayReady) throw error;
-                        clockInfo = undefined;
-                    }
+                let config;
+                try { config = await clockConfig(); }
+                catch (error) {
+                    if (characteristic !== control || !relayReady) throw error;
+                    clockInfo = undefined;
                 }
                 if (characteristic !== control || activeTarget !== id) break;
                 if (!config?.supportsStorage) {
@@ -1928,12 +2077,12 @@ async function runAutoCalibrationRound() {
                     lastConfig = config;
                     kept.push(screenName(id));
                     batchDone++;
-                    batchStates.set(id, "已校时（旧版不支持补偿）");
+                    batchStates.set(id, config ? "已校时（旧版不支持补偿）" : "仅校时 · 设置未确认");
                     renderTargets();
-                    show(`自动校准：${screenName(id)} 不支持屏内走时补偿，已同步时间。`);
+                    show(`自动校准：${screenName(id)} ${config ? "不支持屏内走时补偿" : "设置未确认"}，已同步时间。`);
                     continue;
                 }
-                const health = await readScreenHealth();
+                let health = await readScreenHealth();
                 const preSample = await measureClock("正在测量累计走时漂移");
                 if (characteristic !== control || activeTarget !== id) break;
                 const prevEntry = calibrationVault.get(id);
@@ -1946,103 +2095,77 @@ async function runAutoCalibrationRound() {
                 });
                 const healthKey = clockHealthKey(health);
                 const nextRounds = (prevEntry?.rounds || 0) + 1;
-                let finalSample = preSample;
                 let finalPeriod = config.period;
-
                 if (decision.action === "update") {
-                    batchStates.set(id, `更新补偿 ${decision.newPeriod}`);
+                    batchStates.set(id, `复核电压 · ${decision.newPeriod}`);
                     renderTargets();
-                    showClockProgress(`写入新补偿 ${decision.newPeriod} 并重新校时…`, batchDone, activeIds.length);
-                    await clockConfig(RATE_FLAG + decision.newPeriod);
-                    const checked = await clockConfig();
-                    if (checked.period !== decision.newPeriod || !checked.stored)
-                        throw new Error("屏幕未确认保存新走时补偿");
-                    finalPeriod = checked.period;
-                    finalSample = await syncAndReadBack();
-                    upsertVaultEntry(id, {
-                        period: finalPeriod,
-                        residualDrift: decision.dailyDrift,
-                        verifiedHours: 0,
-                        status: "tuning",
-                        rounds: nextRounds,
-                        baseline: {
-                            at: finalSample.at,
-                            offset: finalSample.offset,
-                            error: finalSample.error,
-                            period: finalPeriod,
-                            healthKey,
-                            zone: finalSample.zone,
-                            shiftSeconds: 0,
-                        },
-                    });
-                    updated.push(`${screenName(id)} (${finalPeriod})`);
-                    batchStates.set(id, `已调校 · ${finalPeriod}`);
-                    show(`自动校准：${screenName(id)} 实测漂移 ${decision.dailyDrift > 0 ? "+" : ""}${decision.dailyDrift.toFixed(1)} 秒/天，已更新补偿至 ${finalPeriod} 并重置验证基线。`);
-                } else if (decision.action === "stabilized") {
-                    finalSample = await syncAndReadBack();
-                    upsertVaultEntry(id, {
-                        period: finalPeriod,
-                        residualDrift: decision.dailyDrift,
-                        verifiedHours: Math.round(decision.elapsedHours * 10) / 10,
-                        status: "stabilized",
-                        rounds: nextRounds,
-                        baseline: prevEntry?.baseline ? {
-                            ...prevEntry.baseline,
-                            shiftSeconds: finalSample.shiftSeconds === null
-                                ? 0 : (prevEntry.baseline.shiftSeconds || 0) + finalSample.shiftSeconds,
-                        } : null,
-                    });
-                    stabilized.push(`${screenName(id)} (${finalPeriod})`);
-                    batchStates.set(id, `已稳定 · ${decision.elapsedHours.toFixed(1)}h`);
-                    show(`自动校准：${screenName(id)} 已连续验证 ${decision.elapsedHours.toFixed(1)} 小时，残余漂移 ${decision.dailyDrift > 0 ? "+" : ""}${decision.dailyDrift.toFixed(1)} 秒/天，补偿 ${finalPeriod} 已稳定归档。`);
-                } else if (decision.action === "keep" || decision.action === "wait") {
-                    finalSample = await syncAndReadBack();
-                    const keepBaseline = finalSample.shiftSeconds !== null && prevEntry?.baseline;
-                    upsertVaultEntry(id, {
-                        period: finalPeriod,
-                        residualDrift: Number.isFinite(decision.dailyDrift) ? decision.dailyDrift : prevEntry?.residualDrift ?? null,
-                        verifiedHours: keepBaseline ? Math.round(decision.elapsedHours * 10) / 10 : 0,
-                        status: prevEntry?.status === "tuning" ? "tuning" : "observing",
-                        rounds: nextRounds,
-                        baseline: keepBaseline ? {
-                            ...prevEntry.baseline,
-                            shiftSeconds: (prevEntry.baseline.shiftSeconds || 0) + finalSample.shiftSeconds,
-                        } : {
-                            at: finalSample.at,
-                            offset: finalSample.offset,
-                            error: finalSample.error,
-                            period: finalPeriod,
-                            healthKey,
-                            zone: finalSample.zone,
-                            shiftSeconds: 0,
-                        },
-                    });
-                    kept.push(`${screenName(id)} (${decision.elapsedHours.toFixed(1)}h)`);
-                    batchStates.set(id, `验证中 · ${decision.elapsedHours.toFixed(1)}/${autoCal.stableHours}h`);
-                    show(`自动校准：${screenName(id)} 保持补偿 ${finalPeriod}（已累计 ${decision.elapsedHours.toFixed(1)}/${autoCal.stableHours} 小时）。`);
-                } else {
-                    finalSample = await syncAndReadBack();
-                    const freshBaseline = healthKey && health.supplyMv >= 2600 && health.rxMv >= 2600 ? {
-                        at: finalSample.at,
-                        offset: finalSample.offset,
-                        error: finalSample.error,
-                        period: finalPeriod,
-                        healthKey,
-                        zone: finalSample.zone,
-                        shiftSeconds: 0,
-                    } : null;
-                    upsertVaultEntry(id, {
-                        period: finalPeriod,
-                        residualDrift: prevEntry?.residualDrift ?? null,
-                        verifiedHours: 0,
-                        status: "observing",
-                        rounds: nextRounds,
-                        baseline: freshBaseline,
-                    });
-                    kept.push(screenName(id));
-                    batchStates.set(id, freshBaseline ? "已建基线" : "已校时 · 电压/复位待确认");
-                    show(`自动校准：${screenName(id)} ${decision.reason}，当前补偿 ${finalPeriod}。`);
+                    showClockProgress("写入前复测电压…", batchDone, activeIds.length);
+                    try {
+                        await clockConfig(RATE_FLAG + decision.newPeriod, healthKey);
+                        const checked = await clockConfig();
+                        if (checked.period !== decision.newPeriod || !checked.stored)
+                            throw new Error("屏幕未确认保存新走时补偿");
+                        finalPeriod = checked.period;
+                    } catch (error) {
+                        if (!(error instanceof RateDeferred)) throw error;
+                        decision.action = "defer";
+                        decision.reason = error.message;
+                        health = targets.get(id)?.health;
+                    }
                 }
+
+                // Keep low-voltage samples on the same timeline. Never count a time
+                // correction as oscillator drift, or apply a stale proposed period.
+                const finalSample = await syncAndReadBack();
+                if (characteristic !== control || activeTarget !== id) break;
+                const action = decision.action;
+                const block = writeBlockReason(health);
+                const previous = prevEntry?.baseline;
+                const continuous = previous && !["baseline", "reset", "update"].includes(action) &&
+                    finalSample.shiftSeconds !== null && clockHealthKey(health) === previous.healthKey;
+                const baseline = continuous ? {
+                    ...previous,
+                    shiftSeconds: (previous.shiftSeconds || 0) + finalSample.shiftSeconds,
+                } : clockHealthKey(health) ? {
+                    at: finalSample.at, offset: finalSample.offset, error: finalSample.error,
+                    period: finalPeriod, healthKey: clockHealthKey(health), zone: finalSample.zone, shiftSeconds: 0,
+                } : null;
+                const hours = continuous ? Math.round(decision.elapsedHours * 10) / 10 : 0;
+                const drift = Number.isFinite(decision.dailyDrift) ? decision.dailyDrift :
+                    action === "wait" ? prevEntry?.residualDrift ?? null : null;
+                const state = !baseline ? "unconfirmed" :
+                    action === "update" ? "tuning" :
+                    action === "stabilized" && continuous ? "stabilized" :
+                    action === "defer" ? "pending" :
+                    block ? "readonly" :
+                    continuous && prevEntry?.status === "tuning" ? "tuning" : "observing";
+                upsertVaultEntry(id, {
+                    period: finalPeriod, residualDrift: drift, verifiedHours: hours,
+                    status: state, baseline, rounds: nextRounds,
+                });
+                const name = screenName(id);
+                const measured = drift == null ? "" : `实测漂移 ${drift > 0 ? "+" : ""}${drift.toFixed(1)} 秒/天，`;
+                let detail;
+                if (state === "tuning" && action === "update") {
+                    updated.push(name);
+                    batchStates.set(id, `已调校 · ${finalPeriod}`);
+                    detail = `已更新补偿至 ${finalPeriod}，开始重新验证`;
+                } else if (state === "stabilized") {
+                    stabilized.push(name);
+                    batchStates.set(id, `已稳定 · ${hours}h`);
+                    detail = `连续验证 ${hours} 小时，已归档`;
+                } else if (state === "pending") {
+                    deferred.push(name);
+                    batchStates.set(id, "等待写入");
+                    detail = `${block || decision.reason}，保留补偿 ${finalPeriod}，下轮复测后重新计算`;
+                } else {
+                    kept.push(name);
+                    const note = !baseline ? "状态未确认" : block ?
+                        (lowVoltage(health) ? "低压仅观测" : "仅观测") : continuous ? `验证中 · ${hours}h` : "已建基线";
+                    batchStates.set(id, note);
+                    detail = [decision.reason, block, note].filter(Boolean).join("，");
+                }
+                show(`自动校准：${name} ${measured}${detail}。`);
                 foundTargets.add(id);
                 lastSuccess = id;
                 lastSample = finalSample;
@@ -2088,6 +2211,7 @@ async function runAutoCalibrationRound() {
             }
             const parts = [];
             if (stabilized.length) parts.push(`新稳定 ${stabilized.length} 台`);
+            if (deferred.length) parts.push(`等待写入 ${deferred.length} 台`);
             if (updated.length) parts.push(`更新补偿 ${updated.length} 台`);
             if (kept.length) parts.push(`继续观测 ${kept.length} 台`);
             if (failed.length) parts.push(`本轮未完成 ${failed.length} 台`);
@@ -2099,6 +2223,7 @@ async function runAutoCalibrationRound() {
         renderTargets();
         renderVault();
     } finally {
+        autoRoundRunning = false;
         batchSyncing = false;
         batchStepLabel = "";
         batchDone = 0;
@@ -2180,6 +2305,8 @@ async function restoreVaultTargets(ids) {
                 batchStates.set(id, `写入 ${entry.period}`);
                 renderTargets();
                 buttons();
+                const current = await clockConfig();
+                if (!current.supportsStorage) throw new Error("此屏不支持保存补偿。");
                 await clockConfig(RATE_FLAG + entry.period);
                 const checked = await clockConfig();
                 if (checked.period !== entry.period || !checked.stored)
@@ -2190,7 +2317,9 @@ async function restoreVaultTargets(ids) {
                 const healthKey = clockHealthKey(health);
                 upsertVaultEntry(id, {
                     period: checked.period,
-                    baseline: healthKey && health.supplyMv >= 2600 && health.rxMv >= 2600 ? {
+                    status: healthKey ? "observing" : "unconfirmed",
+                    verifiedHours: 0, residualDrift: null,
+                    baseline: healthKey ? {
                         at: sample.at,
                         offset: sample.offset,
                         error: sample.error,
@@ -2401,7 +2530,7 @@ $("#apply-refresh").addEventListener("click", () => runClock("#apply-refresh", a
 }));
 
 function checkAutoCalibrationDue() {
-    if (autoCal.enabled) updateAutoCountdown();
+    if (autoCal.enabled || observation) updateAutoCountdown();
     if (!autoCal.enabled || clockBusy || pending || uploading || bridgeBusy || !relayReady ||
         bridgeRevision < 6 || !characteristic || !targets.size || targetState === "checking") return;
     if (autoCal.nextRoundAt && Date.now() >= autoCal.nextRoundAt) {
@@ -2696,6 +2825,7 @@ try { restoreTargets(localStorage.getItem(LAST_RELAY) || ""); }
 catch { storageUnavailable = true; }
 loadVault();
 loadAutoCal();
+renderTargets();
 renderVault();
 buttons();
 if (directoryBridge && isSecureContext && navigator.bluetooth?.getDevices) {
